@@ -1,0 +1,10 @@
+[package]
+name = "spawn-core"
+version = "0.1.0"
+edition = "2021"
+license = "Unlicense"
+publish = false
+
+[dependencies]
+libc.workspace = true
+albox-ipc.workspace = true

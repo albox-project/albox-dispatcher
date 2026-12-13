@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["spawn-core"]
+
+[workspace.dependencies]
+libc = "0.2"
+albox-ipc = { git = "https://github.com/albox-project/albox-ipc", rev = "b1ad625" }
