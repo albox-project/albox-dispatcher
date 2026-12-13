@@ -87,10 +87,16 @@ pub enum PathError {
 /// This is an early, cheap refusal. The helper must still open the file with
 /// `RESOLVE_NO_SYMLINKS` and exec that fd; this check alone is racy.
 pub fn check_path(path: &Path, fs: &dyn PathStat) -> Result<(), PathError> {
-    if !path.starts_with(APPS_ROOT) || path == Path::new(APPS_ROOT) {
+    check_path_under(path, Path::new(APPS_ROOT), fs)
+}
+
+/// Check a path using the trusted-root ownership and mode rules under `root`.
+/// Production callers should use [`check_path`], which fixes the root to `/usr/apps`.
+pub fn check_path_under(path: &Path, root: &Path, fs: &dyn PathStat) -> Result<(), PathError> {
+    if !path.starts_with(root) || path == root {
         return Err(PathError::NotUnderApps);
     }
-    if !is_normal_abs(path) {
+    if !is_normal_abs(root) || !is_normal_abs(path) {
         return Err(PathError::NotNormal);
     }
     let mut cur = PathBuf::new();

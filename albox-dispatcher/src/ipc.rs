@@ -1,0 +1,108 @@
+//! Strict request parsing and dispatcher operation seams.
+use crate::Catalog;
+use albox_ipc::Message;
+use serde_json::{json, Value};
+use spawn_core::AppId;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    List,
+    Launch(AppId),
+    Stop(AppId),
+    Activate(AppId),
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    UnknownOp,
+    BadRequest,
+    UnknownApp,
+}
+
+/// Parse a request, rejecting every extra field so clients cannot override commands.
+pub fn parse_request(message: &Message) -> Result<Request, Refusal> {
+    let object = message.payload.as_object().ok_or(Refusal::BadRequest)?;
+    match message.op.as_str() {
+        "list" if object.is_empty() => Ok(Request::List),
+        "launch" | "stop" | "activate" => {
+            if object.len() != 1 {
+                return Err(Refusal::BadRequest);
+            }
+            let id = object
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or(Refusal::BadRequest)?;
+            let id = AppId::parse(id.as_bytes()).map_err(|_| Refusal::BadRequest)?;
+            match message.op.as_str() {
+                "launch" => Ok(Request::Launch(id)),
+                "stop" => Ok(Request::Stop(id)),
+                "activate" => Ok(Request::Activate(id)),
+                _ => Err(Refusal::UnknownOp),
+            }
+        }
+        "list" => Err(Refusal::BadRequest),
+        _ => Err(Refusal::UnknownOp),
+    }
+}
+
+/// Side effects supplied by the eventual compositor/spawn integration.
+pub trait AppControl {
+    fn launch(&mut self, id: &AppId) -> Result<Value, String>;
+    fn stop(&mut self, id: &AppId) -> Result<Value, String>;
+    fn activate(&mut self, id: &AppId) -> Result<Value, String>;
+}
+
+/// Apply one validated request. Listing always reflects the current catalog snapshot.
+pub fn handle(
+    request: Request,
+    catalog: &Catalog,
+    control: &mut impl AppControl,
+) -> Result<Value, String> {
+    match request {
+        Request::List => Ok(
+            json!({"apps": catalog.list().map(|a| json!({"id":a.id,"name":a.name,"icon":a.icon})).collect::<Vec<_>>()}),
+        ),
+        Request::Launch(id) => {
+            known(catalog, &id)?;
+            control.launch(&id)
+        }
+        Request::Stop(id) => {
+            known(catalog, &id)?;
+            control.stop(&id)
+        }
+        Request::Activate(id) => {
+            known(catalog, &id)?;
+            control.activate(&id)
+        }
+    }
+}
+fn known(catalog: &Catalog, id: &AppId) -> Result<(), String> {
+    catalog
+        .find(id.as_str())
+        .map(|_| ())
+        .ok_or_else(|| "unknown app".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use albox_ipc::Kind;
+    fn msg(op: &str, value: Value) -> Message {
+        Message::new(Kind::Request, 1, op, value)
+    }
+    #[test]
+    fn operations_accept_only_id_payloads() {
+        assert_eq!(
+            parse_request(&msg("launch", json!({"id":"demo"}))),
+            Ok(Request::Launch(AppId::parse(b"demo").unwrap()))
+        );
+        for (op, payload) in [
+            ("launch", json!({"id":"demo","command":"/bin/sh"})),
+            ("stop", json!({"id":"demo","args":[]})),
+            ("activate", json!({"id":"../demo"})),
+            ("list", json!({"id":"demo"})),
+        ] {
+            assert_eq!(parse_request(&msg(op, payload)), Err(Refusal::BadRequest));
+        }
+        assert_eq!(parse_request(&msg("list", json!({}))), Ok(Request::List));
+    }
+}

@@ -11,7 +11,7 @@ mod request;
 mod table;
 mod target;
 
-pub use path::{check_path, FileKind, FileMeta, PathError, PathStat, RealStat};
+pub use path::{check_path, check_path_under, FileKind, FileMeta, PathError, PathStat, RealStat};
 pub use plan::{prepare, SpawnError, SpawnPlan, WAYLAND_FD};
 pub use request::{AppId, RequestError, MAX_ID_LEN};
 pub use table::{Entry, Table, TableError, APPS_ROOT, MAX_TABLE_BYTES};

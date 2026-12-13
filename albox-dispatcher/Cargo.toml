@@ -1,0 +1,13 @@
+[package]
+name = "albox-dispatcher"
+version = "0.1.0"
+edition = "2021"
+license = "Unlicense"
+publish = false
+
+[dependencies]
+albox-ipc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+spawn-core = { path = "../spawn-core" }
