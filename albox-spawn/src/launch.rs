@@ -15,8 +15,40 @@ use std::time::Duration;
 /// Longest the daemon waits for a child to either exec or report failure.
 const EXEC_WAIT: Duration = Duration::from_secs(5);
 const NOFILE_LIMIT: u64 = 1024;
+/// Per-app process limit; set ALBOX_SPAWN_NPROC_LIMIT at build time (default 64).
+const NPROC_LIMIT: u64 = match option_env!("ALBOX_SPAWN_NPROC_LIMIT") {
+    Some(v) => match parse_u64(v.as_bytes()) {
+        Some(n) if n > 0 => n,
+        _ => 64,
+    },
+    None => 64,
+};
+const fn parse_u64(s: &[u8]) -> Option<u64> {
+    let mut i = 0;
+    let mut n = 0u64;
+    while i < s.len() {
+        let b = s[i];
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let multiplied = match n.checked_mul(10) {
+            Some(x) => x,
+            None => return None,
+        };
+        n = match multiplied.checked_add((b - b'0') as u64) {
+            Some(x) => x,
+            None => return None,
+        };
+        i += 1;
+    }
+    if i == 0 {
+        None
+    } else {
+        Some(n)
+    }
+}
 const APP_UMASK: libc::mode_t = 0o077;
-/// Fixed child fd layout: 0 = /dev/null, 1/2 inherited, 3 = Wayland socket,
+/// Fixed child fd layout: 0/1/2 = /dev/null, 3 = Wayland socket,
 /// 4 = exec file, 5 = failure pipe; everything from `FIRST_CLOSED` is closed.
 const EXEC_FD: RawFd = 4;
 const ERR_FD: RawFd = 5;
@@ -53,29 +85,45 @@ pub trait Launcher {
 
 pub struct RealLauncher {
     pub table: PathBuf,
-    /// The only uid that may own the table and the app binaries (0 in the
-    /// daemon; tests pass their own euid).
+    /// The only uid that may own the table and the app binaries.
     pub owner_uid: u32,
+    pub client_uid: u32,
 }
 
 impl Launcher for RealLauncher {
     fn start(&mut self, id: &spawn_core::AppId, wayland: OwnedFd) -> Result<i32, StartError> {
-        let table = load_table(&self.table, self.owner_uid).ok_or(err("table_unreadable"))?;
-        let plan = prepare(
-            id.as_str().as_bytes(),
-            &table,
+        let plan = prepare_plan(
+            &self.table,
+            self.owner_uid,
+            self.client_uid,
+            id,
             &spawn_core::RealStat,
             system_user,
-        )
-        .map_err(|e| match e {
-            SpawnError::Request(_) => err("bad_request"),
-            SpawnError::UnknownId => err("unknown_id"),
-            SpawnError::Path(_) => err("path_refused"),
-            SpawnError::Target(_) => err("target_refused"),
-        })?;
+        )?;
         let exe = open_exe(&plan.path, self.owner_uid).map_err(err)?;
         spawn(&plan, exe, wayland)
     }
+}
+
+fn prepare_plan(
+    table_path: &Path,
+    owner_uid: u32,
+    client_uid: u32,
+    id: &spawn_core::AppId,
+    fs: &dyn spawn_core::PathStat,
+    lookup: impl FnOnce(&str) -> Option<(u32, u32)>,
+) -> Result<SpawnPlan, StartError> {
+    let table = load_table(table_path, owner_uid).ok_or(err("table_unreadable"))?;
+    let plan = prepare(id.as_str().as_bytes(), &table, fs, lookup).map_err(|e| match e {
+        SpawnError::Request(_) => err("bad_request"),
+        SpawnError::UnknownId => err("unknown_id"),
+        SpawnError::Path(_) => err("path_refused"),
+        SpawnError::Target(_) => err("target_refused"),
+    })?;
+    if plan.target.uid == client_uid {
+        return Err(err("target_refused"));
+    }
+    Ok(plan)
 }
 
 /// Read the table through fds we hold: open the parent directory without
@@ -204,6 +252,15 @@ fn spawn(plan: &SpawnPlan, exe: OwnedFd, wayland: OwnedFd) -> Result<i32, StartE
 }
 
 fn spawn_inner(plan: &SpawnPlan, exe: OwnedFd, wayland: OwnedFd) -> Result<i32, Fail> {
+    spawn_inner_impl(plan, exe, wayland, true)
+}
+
+fn spawn_inner_impl(
+    plan: &SpawnPlan,
+    exe: OwnedFd,
+    wayland: OwnedFd,
+    drop_privs: bool,
+) -> Result<i32, Fail> {
     let setup = |c| Fail::Setup(err(c));
     // Everything the child touches is built here, before fork.
     let argv0 = cstr(&plan.path).ok_or(setup("bad_table"))?;
@@ -256,6 +313,7 @@ fn spawn_inner(plan: &SpawnPlan, exe: OwnedFd, wayland: OwnedFd) -> Result<i32, 
                 wr.as_raw_fd(),
                 devnull.as_raw_fd(),
                 ppid,
+                drop_privs,
             )
         }
     }
@@ -314,6 +372,7 @@ unsafe fn child(
     errfd: RawFd,
     devnull: RawFd,
     ppid: libc::pid_t,
+    drop_privs: bool,
 ) -> ! {
     // From step 2 on the failure channel is the fixed `ERR_FD`: close_range
     // closes the original `errfd`, so the macro must never name it.
@@ -343,6 +402,8 @@ unsafe fn child(
     }
     step!(2, libc::dup3(x, EXEC_FD, libc::O_CLOEXEC));
     step!(3, libc::dup2(n, 0));
+    step!(17, libc::dup2(n, 1));
+    step!(18, libc::dup2(n, 2));
     // dup2 clears CLOEXEC: this one fd is meant to survive exec.
     step!(4, libc::dup2(w, WAYLAND_FD));
     // Close everything else, including the staging copies.
@@ -365,6 +426,7 @@ unsafe fn child(
     );
     libc::umask(APP_UMASK);
     step!(6, libc::setsid());
+    step!(19, libc::chdir(c"/".as_ptr()));
     let nofile = libc::rlimit {
         rlim_cur: NOFILE_LIMIT,
         rlim_max: NOFILE_LIMIT,
@@ -375,22 +437,46 @@ unsafe fn child(
         rlim_max: 0,
     };
     step!(8, libc::setrlimit(libc::RLIMIT_CORE, &nocore));
+    let nproc = libc::rlimit {
+        rlim_cur: NPROC_LIMIT,
+        rlim_max: NPROC_LIMIT,
+    };
+    step!(20, libc::setrlimit(libc::RLIMIT_NPROC, &nproc));
     step!(9, libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0));
-    // Drop: groups first, then gid, then uid; all three ids of each.
-    step!(10, libc::setgroups(0, std::ptr::null()));
-    step!(
-        11,
-        libc::setresgid(plan.target.gid, plan.target.gid, plan.target.gid)
-    );
-    step!(
-        12,
-        libc::setresuid(plan.target.uid, plan.target.uid, plan.target.uid)
-    );
-    // The drop must be irreversible: regaining root has to fail.
-    if libc::setuid(0) == 0 {
-        let b = 13u8;
-        libc::write(ERR_FD, (&b as *const u8).cast(), 1);
-        libc::_exit(127);
+    if drop_privs {
+        // Drop: groups first, then gid, then uid; all three ids of each.
+        step!(10, libc::setgroups(0, std::ptr::null()));
+        step!(
+            11,
+            libc::setresgid(plan.target.gid, plan.target.gid, plan.target.gid)
+        );
+        step!(
+            12,
+            libc::setresuid(plan.target.uid, plan.target.uid, plan.target.uid)
+        );
+        // The drop must be irreversible: regaining root has to fail.
+        let mut ru = 0;
+        let mut eu = 0;
+        let mut su = 0;
+        let mut rg = 0;
+        let mut eg = 0;
+        let mut sg = 0;
+        let ng = libc::getgroups(0, std::ptr::null_mut());
+        if libc::getresuid(&mut ru, &mut eu, &mut su) < 0
+            || libc::getresgid(&mut rg, &mut eg, &mut sg) < 0
+            || ru != plan.target.uid
+            || eu != plan.target.uid
+            || su != plan.target.uid
+            || rg != plan.target.gid
+            || eg != plan.target.gid
+            || sg != plan.target.gid
+            || ng != 0
+            || libc::setuid(0) == 0
+        {
+            let b = 13u8;
+            libc::write(ERR_FD, (&b as *const u8).cast(), 1);
+            libc::_exit(127);
+        }
     }
     // Die with the daemon (set after the uid change, which clears it). The
     // getppid check closes the window in which the daemon died already.
@@ -419,6 +505,7 @@ unsafe fn child(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::os::unix::net::UnixStream;
 
@@ -525,6 +612,115 @@ mod tests {
         }
         assert!(open_exe(&d, me()).is_err(), "directory");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    struct TestFs;
+    impl spawn_core::PathStat for TestFs {
+        fn lstat(&self, path: &Path) -> std::io::Result<spawn_core::FileMeta> {
+            let kind = if path == Path::new("/usr/apps/a/run") {
+                spawn_core::FileKind::File
+            } else {
+                spawn_core::FileKind::Dir
+            };
+            Ok(spawn_core::FileMeta {
+                kind,
+                uid: 0,
+                mode: 0o755,
+            })
+        }
+    }
+
+    #[test]
+    fn prepare_plan_refuses_client_uid_equality() {
+        let d = dir("prepare-plan");
+        let table_path = d.join("spawn.table");
+        put(&table_path, TABLE, 0o600);
+        let id = spawn_core::AppId::parse(b"a").unwrap();
+        let me = me();
+        assert_eq!(
+            prepare_plan(&table_path, me, me, &id, &TestFs, |_| Some((me, me + 1))),
+            Err(err("target_refused"))
+        );
+        assert!(
+            prepare_plan(&table_path, me, me + 1, &id, &TestFs, |_| Some((
+                me,
+                me + 1
+            )))
+            .is_ok()
+        );
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn child_probe_noop() {
+        if std::env::var_os("ALBOX_SPAWN_TEST_CHILD_PROBE").is_none() {
+            return;
+        }
+        let cwd = std::env::current_dir().unwrap();
+        let mut stdout: libc::stat = unsafe { std::mem::zeroed() };
+        let mut stderr: libc::stat = unsafe { std::mem::zeroed() };
+        let mut null: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(1, &mut stdout) }, 0);
+        assert_eq!(unsafe { libc::fstat(2, &mut stderr) }, 0);
+        assert_eq!(unsafe { libc::stat(c"/dev/null".as_ptr(), &mut null) }, 0);
+        let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut limit) },
+            0
+        );
+        let output = format!(
+            "{} {} {} {} {}",
+            cwd.display(),
+            stdout.st_rdev,
+            stderr.st_rdev,
+            null.st_rdev,
+            limit.rlim_cur
+        );
+        let bytes = output.as_bytes();
+        assert_eq!(
+            unsafe { libc::write(spawn_core::WAYLAND_FD, bytes.as_ptr().cast(), bytes.len()) },
+            bytes.len() as isize
+        );
+    }
+
+    #[test]
+    fn child_hardening_behavior() {
+        let binary = std::env::current_exe().unwrap();
+        let plan = SpawnPlan {
+            path: binary.clone(),
+            args: vec!["--exact".into(), "launch::tests::child_probe_noop".into()],
+            target: spawn_core::Target {
+                uid: me(),
+                gid: unsafe { libc::getegid() },
+            },
+            fd: spawn_core::WAYLAND_FD,
+            env: vec![
+                ("WAYLAND_SOCKET".into(), "3".into()),
+                ("ALBOX_SPAWN_TEST_CHILD_PROBE".into(), "1".into()),
+            ],
+        };
+        let exe = OwnedFd::from(File::open(binary).unwrap());
+        let (mut parent, child_socket) = UnixStream::pair().unwrap();
+        let pid = spawn_inner_impl(&plan, exe, child_socket.into(), false).unwrap();
+        let mut output = String::new();
+        parent.read_to_string(&mut output).unwrap();
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "child status {status}"
+        );
+        let fields: Vec<_> = output.split_whitespace().collect();
+        assert_eq!(fields[0], "/");
+        let null: libc::stat = unsafe {
+            let mut s = std::mem::zeroed();
+            libc::stat(c"/dev/null".as_ptr(), &mut s);
+            s
+        };
+        assert_eq!(fields[1], null.st_rdev.to_string());
+        assert_eq!(fields[2], null.st_rdev.to_string());
+        assert_eq!(fields[3], null.st_rdev.to_string());
+        assert_eq!(fields[4], NPROC_LIMIT.to_string());
     }
 
     #[test]

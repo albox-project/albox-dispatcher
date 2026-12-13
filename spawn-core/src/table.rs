@@ -36,6 +36,9 @@ pub struct Entry {
 
 /// Parsed `/etc/albox/spawn.table`.
 ///
+/// Entries name executable binaries only, not scripts: execveat uses an
+/// `O_CLOEXEC` file descriptor, so a script's interpreter handoff fails with ENOENT.
+///
 /// Line format, fields separated by single TABs:
 /// `id TAB /usr/apps/<...> [TAB arg]...`
 /// Blank lines and lines starting with `#` are ignored. No quoting, no escapes.

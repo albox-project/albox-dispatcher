@@ -18,6 +18,26 @@ const DEFAULT_TABLE: &str = "/etc/albox/spawn.table";
 /// Account whose uid may talk to the helper.
 const CLIENT_USER: &str = "albox-sys";
 
+fn safe_startup_ids(ruid: u32, euid: u32, secure: libc::c_ulong) -> bool {
+    ruid == 0 && euid == 0 && secure == 0
+}
+
+fn verify_startup() -> Result<(), &'static str> {
+    // SAFETY: These queries have no pointer arguments or side effects.
+    let (ruid, euid, secure) = unsafe {
+        (
+            libc::getuid(),
+            libc::geteuid(),
+            libc::getauxval(libc::AT_SECURE),
+        )
+    };
+    if safe_startup_ids(ruid, euid, secure) {
+        Ok(())
+    } else {
+        Err("must run as real/effective root without AT_SECURE")
+    }
+}
+
 static STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_term(_: libc::c_int) {
@@ -76,15 +96,9 @@ fn bind_socket(path: &Path, uid: u32) -> std::io::Result<UnixListener> {
     let owned = (|| {
         let c = std::ffi::CString::new(path.as_os_str().as_bytes())
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-        // SAFETY: `c` is NUL-terminated; chmod/lchown only read it. lchown so
+        // SAFETY: `c` is NUL-terminated; lchown only reads it. lchown so
         // a path swapped for a symlink is never followed.
-        let r = unsafe {
-            if libc::chmod(c.as_ptr(), 0o600) < 0 {
-                -1
-            } else {
-                libc::lchown(c.as_ptr(), uid, u32::MAX)
-            }
-        };
+        let r = unsafe { libc::lchown(c.as_ptr(), uid, u32::MAX) };
         if r < 0 {
             Err(std::io::Error::last_os_error())
         } else {
@@ -99,6 +113,7 @@ fn bind_socket(path: &Path, uid: u32) -> std::io::Result<UnixListener> {
 }
 
 fn run() -> Result<(), String> {
+    verify_startup().map_err(str::to_owned)?;
     let args = parse_args()?;
     let uid = match args.client_uid {
         Some(u) => u,
@@ -132,6 +147,7 @@ fn run() -> Result<(), String> {
         launch::RealLauncher {
             table: args.table,
             owner_uid: 0,
+            client_uid: uid,
         },
         uid,
     );
@@ -164,14 +180,34 @@ mod tests {
     }
 
     #[test]
+    fn startup_guard_rejects_nonroot_and_secure_exec() {
+        assert!(safe_startup_ids(0, 0, 0));
+        assert!(!safe_startup_ids(1, 0, 0));
+        assert!(!safe_startup_ids(0, 1, 0));
+        assert!(!safe_startup_ids(0, 0, 1));
+    }
+
+    #[test]
     fn socket_is_0600_for_own_uid() {
         let d = dir("sock");
         let p = d.join("s.sock");
         // SAFETY: geteuid cannot fail.
         let me = unsafe { libc::geteuid() };
+        // Production sets this before bind; the mode must come from umask.
+        let old = unsafe { libc::umask(0o177) };
         let _l = bind_socket(&p, me).unwrap();
-        // Red when chmod is dropped, only under a host umask of 022 or looser.
+        unsafe { libc::umask(old) };
         assert_eq!(std::fs::symlink_metadata(&p).unwrap().mode() & 0o777, 0o600);
+        drop(_l);
+        let loose = d.join("loose.sock");
+        let old = unsafe { libc::umask(0o022) };
+        let listener = bind_socket(&loose, me).unwrap();
+        unsafe { libc::umask(old) };
+        assert_eq!(
+            std::fs::symlink_metadata(&loose).unwrap().mode() & 0o777,
+            0o755
+        );
+        drop(listener);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

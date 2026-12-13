@@ -158,21 +158,26 @@ impl<O: Os, L: Launcher> Daemon<O, L> {
             Err(_) => return false,
         };
         let op = message.op.clone();
-        let reply = match parse_request(&message, fd.is_some()) {
-            Err(r) => c.reply_error(message.id, &op, r.code(), "request refused"),
-            Ok(Request::StopAll) => match self.stop_all(c) {
-                Ok(()) => c.reply(message.id, &op, json!({}), None),
-                Err(()) => c.reply_error(message.id, &op, "stuck", "a group did not die"),
-            },
-            Ok(Request::Spawn(id)) => match self.spawn(&id, fd) {
-                Ok(pid) => c.reply(
-                    message.id,
-                    &op,
-                    json!({ "id": id.as_str(), "pid": pid }),
-                    None,
-                ),
-                Err(e) => c.reply_error(message.id, &op, e.code, "start refused"),
-            },
+        let fd_valid = fd.as_ref().is_none_or(|f| valid_wayland_fd(f.as_raw_fd()));
+        let reply = if !fd_valid {
+            c.reply_error(message.id, &op, "bad_fd", "expected AF_UNIX stream socket")
+        } else {
+            match parse_request(&message, fd.is_some()) {
+                Err(r) => c.reply_error(message.id, &op, r.code(), "request refused"),
+                Ok(Request::StopAll) => match self.stop_all(c) {
+                    Ok(()) => c.reply(message.id, &op, json!({}), None),
+                    Err(()) => c.reply_error(message.id, &op, "stuck", "a group did not die"),
+                },
+                Ok(Request::Spawn(id)) => match self.spawn(&id, fd) {
+                    Ok(pid) => c.reply(
+                        message.id,
+                        &op,
+                        json!({ "id": id.as_str(), "pid": pid }),
+                        None,
+                    ),
+                    Err(e) => c.reply_error(message.id, &op, e.code, "start refused"),
+                },
+            }
         };
         reply.is_ok()
     }
@@ -191,6 +196,38 @@ impl<O: Os, L: Launcher> Daemon<O, L> {
         self.procs
             .terminate(&mut self.os, STOP_GRACE, &mut |e| send_exited(c, &e))
             .map_err(|_| ())
+    }
+}
+
+fn valid_wayland_fd(fd: i32) -> bool {
+    // SAFETY: fstat/getsockopt write only into initialized local storage.
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd, &mut st) < 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+            return false;
+        }
+        let mut domain: libc::c_int = 0;
+        let mut ty: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_DOMAIN,
+            (&mut domain as *mut libc::c_int).cast(),
+            &mut len,
+        ) == 0
+            && domain == libc::AF_UNIX
+            && {
+                len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_TYPE,
+                    (&mut ty as *mut libc::c_int).cast(),
+                    &mut len,
+                ) == 0
+                    && ty == libc::SOCK_STREAM
+            }
     }
 }
 
@@ -229,6 +266,16 @@ mod tests {
 
     fn req(op: &str, payload: Value) -> Message {
         Message::new(Kind::Request, 1, op, payload)
+    }
+
+    #[test]
+    fn validates_passed_fd_kind() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        assert!(valid_wayland_fd(stream.as_raw_fd()));
+        let (datagram, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        assert!(!valid_wayland_fd(datagram.as_raw_fd()));
+        let file = std::fs::File::open("/dev/null").unwrap();
+        assert!(!valid_wayland_fd(file.as_raw_fd()));
     }
 
     #[test]
