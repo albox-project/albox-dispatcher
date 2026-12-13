@@ -1,0 +1,391 @@
+//! Live app table and the stop logic, over an injected OS so the timing and
+//! reaping rules are host-testable without root or real processes.
+
+use std::time::Duration;
+
+/// Grace between SIGTERM and SIGKILL for `stop_all`.
+pub const STOP_GRACE: Duration = Duration::from_secs(2);
+/// After SIGKILL, how long a group may stay unreaped before we report failure.
+pub const KILL_WAIT: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(20);
+
+/// The few process operations the table needs.
+pub trait Os {
+    /// Signal the whole process group `pgid` (the app is its own group leader).
+    fn killpg(&mut self, pgid: i32, sig: i32);
+    /// Non-blocking reap of exactly `pid`. `Some(status)` once it is gone:
+    /// the exit code, or `128 + signal` when killed. Never waits for others.
+    fn try_reap(&mut self, pid: i32) -> Option<i32>;
+    /// Monotonic time.
+    fn now(&mut self) -> Duration;
+    fn sleep(&mut self, d: Duration);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exited {
+    pub id: String,
+    pub pid: i32,
+    pub status: i32,
+}
+
+#[derive(Debug)]
+struct Slot {
+    id: String,
+    pid: i32,
+}
+
+#[derive(Debug)]
+pub struct Procs {
+    slots: Vec<Slot>,
+    max: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Stuck;
+
+impl Procs {
+    pub fn new(max: usize) -> Self {
+        Procs {
+            slots: Vec::new(),
+            max,
+        }
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.slots.len() >= self.max
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub fn add(&mut self, id: &str, pid: i32) {
+        self.slots.push(Slot {
+            id: id.to_owned(),
+            pid,
+        });
+    }
+
+    /// Reap every slot that has exited; the slot is freed with the reap.
+    pub fn reap(&mut self, os: &mut dyn Os) -> Vec<Exited> {
+        let mut out = Vec::new();
+        self.slots.retain(|s| match os.try_reap(s.pid) {
+            Some(status) => {
+                out.push(Exited {
+                    id: s.id.clone(),
+                    pid: s.pid,
+                    status,
+                });
+                false
+            }
+            None => true,
+        });
+        out
+    }
+
+    /// SIGTERM every group, SIGKILL the survivors after `grace` (zero: straight
+    /// to SIGKILL), return once every slot is reaped. `sink` gets each exit.
+    /// `Err(Stuck)` when a group is still unreaped `KILL_WAIT` after SIGKILL.
+    pub fn terminate(
+        &mut self,
+        os: &mut dyn Os,
+        grace: Duration,
+        sink: &mut dyn FnMut(Exited),
+    ) -> Result<(), Stuck> {
+        let start = os.now();
+        let mut killed_at = None;
+        if grace.is_zero() {
+            self.signal_all(os, libc::SIGKILL);
+            killed_at = Some(start);
+        } else {
+            self.signal_all(os, libc::SIGTERM);
+        }
+        loop {
+            self.reap(os).into_iter().for_each(&mut *sink);
+            if self.slots.is_empty() {
+                return Ok(());
+            }
+            let now = os.now();
+            match killed_at {
+                None if now - start >= grace => {
+                    self.signal_all(os, libc::SIGKILL);
+                    killed_at = Some(now);
+                }
+                Some(t) if now - t >= KILL_WAIT => return Err(Stuck),
+                _ => os.sleep(POLL),
+            }
+        }
+    }
+
+    fn signal_all(&self, os: &mut dyn Os, sig: i32) {
+        for s in &self.slots {
+            os.killpg(s.pid, sig);
+        }
+    }
+}
+
+/// The real thing: `kill(-pgid)`, `waitpid(pid, WNOHANG)` on known pids only.
+pub struct RealOs {
+    t0: std::time::Instant,
+}
+
+impl RealOs {
+    pub fn new() -> Self {
+        RealOs {
+            t0: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Os for RealOs {
+    fn killpg(&mut self, pgid: i32, sig: i32) {
+        if pgid > 1 {
+            // SAFETY: plain syscall on an integer id we spawned; pgid > 1 so
+            // it can never address "every process" (-1) or init's group.
+            unsafe { libc::kill(-pgid, sig) };
+        }
+    }
+
+    fn try_reap(&mut self, pid: i32) -> Option<i32> {
+        // Peek first (WNOWAIT) so the leader stays a zombie, which keeps its
+        // pid from being recycled while we kill the rest of its group.
+        // SAFETY: `info` is zeroed and only written by the kernel.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: valid out pointer; WNOHANG never blocks.
+        let r = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if r < 0 {
+            // Not our child any more (ECHILD): free the slot, no group kill.
+            return Some(-1);
+        }
+        // SAFETY: waitid succeeded; si_pid is valid to read.
+        if unsafe { info.si_pid() } == 0 {
+            return None;
+        }
+        // The leader is gone: kill what it left behind. pgid == pid only
+        // because `step!(6, setsid())` made the leader a group leader; no pgid
+        // is stored. A child that calls setsid/setpgid escapes this (the real
+        // fix is cgroups, out of scope). Every leader exit is covered, clean
+        // ones too: no table app is meant to daemonize.
+        self.killpg(pid, libc::SIGKILL);
+        let mut st = 0;
+        // SAFETY: `st` is a valid out pointer; the zombie is ours.
+        let w = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) };
+        if w <= 0 {
+            Some(-1)
+        } else if libc::WIFEXITED(st) {
+            Some(libc::WEXITSTATUS(st))
+        } else {
+            Some(128 + libc::WTERMSIG(st))
+        }
+    }
+
+    fn now(&mut self) -> Duration {
+        self.t0.elapsed()
+    }
+
+    fn sleep(&mut self, d: Duration) {
+        std::thread::sleep(d);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// Injected process table: each pid dies on the first signal in `dies_on`.
+    #[derive(Default)]
+    pub struct FakeOs {
+        pub clock: Duration,
+        pub alive: HashMap<i32, i32>, // pid -> signal that kills it
+        pub gone: HashMap<i32, i32>,  // pid -> status, waiting to be reaped
+        pub sent: Vec<(Duration, i32, i32)>,
+    }
+
+    impl FakeOs {
+        pub fn app(&mut self, pid: i32, dies_on: i32) {
+            self.alive.insert(pid, dies_on);
+        }
+    }
+
+    impl Os for FakeOs {
+        fn killpg(&mut self, pgid: i32, sig: i32) {
+            self.sent.push((self.clock, pgid, sig));
+            if self.alive.get(&pgid) == Some(&sig) {
+                self.alive.remove(&pgid);
+                self.gone.insert(pgid, 128 + sig);
+            }
+        }
+        fn try_reap(&mut self, pid: i32) -> Option<i32> {
+            self.gone.remove(&pid)
+        }
+        fn now(&mut self) -> Duration {
+            self.clock
+        }
+        fn sleep(&mut self, d: Duration) {
+            self.clock += d;
+        }
+    }
+
+    #[test]
+    fn stop_all_reaps() {
+        let mut os = FakeOs::default();
+        os.app(10, libc::SIGTERM); // polite
+        os.app(11, libc::SIGKILL); // ignores SIGTERM
+        os.app(12, libc::SIGKILL);
+        let mut p = Procs::new(4);
+        p.add("a", 10);
+        p.add("b", 11);
+        p.add("c", 12);
+        let mut seen = Vec::new();
+        p.terminate(&mut os, STOP_GRACE, &mut |e| seen.push(e))
+            .unwrap();
+        assert!(p.is_empty());
+        // SIGTERM to all at t=0; SIGKILL only to the two survivors, not before 2 s.
+        let term: Vec<_> = os.sent.iter().filter(|s| s.2 == libc::SIGTERM).collect();
+        let kill: Vec<_> = os.sent.iter().filter(|s| s.2 == libc::SIGKILL).collect();
+        assert_eq!(term.len(), 3);
+        assert!(term.iter().all(|s| s.0 == Duration::ZERO));
+        assert_eq!(kill.iter().map(|s| s.1).collect::<Vec<_>>(), [11, 12]);
+        assert!(kill.iter().all(|s| s.0 >= STOP_GRACE));
+        seen.sort_by_key(|e| e.pid);
+        assert_eq!(
+            seen,
+            [
+                Exited {
+                    id: "a".into(),
+                    pid: 10,
+                    status: 128 + libc::SIGTERM
+                },
+                Exited {
+                    id: "b".into(),
+                    pid: 11,
+                    status: 128 + libc::SIGKILL
+                },
+                Exited {
+                    id: "c".into(),
+                    pid: 12,
+                    status: 128 + libc::SIGKILL
+                },
+            ]
+        );
+        println!("STOP_ALL_REAPS PASS");
+    }
+
+    #[test]
+    fn zero_grace_goes_straight_to_sigkill() {
+        let mut os = FakeOs::default();
+        os.app(10, libc::SIGKILL);
+        let mut p = Procs::new(1);
+        p.add("a", 10);
+        p.terminate(&mut os, Duration::ZERO, &mut |_| {}).unwrap();
+        assert_eq!(os.sent, [(Duration::ZERO, 10, libc::SIGKILL)]);
+    }
+
+    #[test]
+    fn unkillable_group_is_reported_not_waited_on_forever() {
+        let mut os = FakeOs::default();
+        os.app(10, 0); // no signal kills it
+        let mut p = Procs::new(1);
+        p.add("a", 10);
+        assert_eq!(p.terminate(&mut os, STOP_GRACE, &mut |_| {}), Err(Stuck));
+        assert!(!p.is_empty());
+        assert!(os.clock >= STOP_GRACE + KILL_WAIT);
+    }
+
+    #[test]
+    fn empty_table_returns_at_once() {
+        let mut os = FakeOs::default();
+        let mut p = Procs::new(1);
+        p.terminate(&mut os, STOP_GRACE, &mut |_| {}).unwrap();
+        assert!(os.sent.is_empty() && os.clock.is_zero());
+    }
+
+    #[test]
+    fn reap_frees_slot_and_cap_holds() {
+        let mut os = FakeOs::default();
+        let mut p = Procs::new(2);
+        p.add("a", 10);
+        p.add("b", 11);
+        assert!(p.is_full());
+        os.gone.insert(10, 3);
+        let ex = p.reap(&mut os);
+        assert_eq!(ex.len(), 1);
+        assert_eq!((ex[0].id.as_str(), ex[0].pid, ex[0].status), ("a", 10, 3));
+        assert!(!p.is_full());
+        assert!(p.reap(&mut os).is_empty());
+    }
+
+    /// A leader that exits leaves a background child in its group: `try_reap`
+    /// must kill it.
+    #[test]
+    fn leader_exit_kills_its_group() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        struct Guard(i32);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                // SAFETY: plain kill of the test's own sleeper / its group.
+                unsafe {
+                    libc::kill(self.0, libc::SIGKILL);
+                    libc::kill(-self.0, libc::SIGKILL);
+                }
+            }
+        }
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & echo $!; exit 0"])
+            .stdout(Stdio::piped());
+        // SAFETY: setsid is async-signal-safe; makes the shell a group leader.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            })
+        };
+        // The leader is reaped by `RealOs::try_reap`, which is under test.
+        #[allow(clippy::zombie_processes)]
+        let mut child = cmd.spawn().unwrap();
+        let leader = child.id() as i32;
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let sleeper: i32 = line.trim().parse().unwrap();
+        let _g = Guard(sleeper);
+
+        let mut os = RealOs::new();
+        let mut status = None;
+        for _ in 0..500 {
+            status = os.try_reap(leader);
+            if status.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(status, Some(0));
+        let stat = format!("/proc/{sleeper}/stat");
+        let mut dead = false;
+        for _ in 0..500 {
+            match std::fs::read_to_string(&stat) {
+                Err(_) => dead = true,
+                Ok(t) => dead = t.rsplit(") ").next().is_some_and(|r| r.starts_with('Z')),
+            }
+            if dead {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(dead, "sleeper outlived its leader");
+    }
+}

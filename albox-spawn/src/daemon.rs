@@ -1,0 +1,392 @@
+//! Socket, peer check, request dispatch and the poll loop. One dispatcher
+//! connection at a time, one request handled to completion at a time, so at
+//! most one start is ever in flight.
+
+use crate::launch::{Launcher, StartError};
+use crate::procs::{Exited, Os, Procs, STOP_GRACE};
+use albox_ipc::{Connection, Error, Message, Received};
+use serde_json::{json, Value};
+use spawn_core::AppId;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixListener;
+use std::time::Duration;
+
+/// Live apps at once.
+pub const MAX_APPS: usize = 4;
+/// Per-frame I/O deadline on the dispatcher connection.
+pub const IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A request after validation, before any side effect.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Request {
+    Spawn(AppId),
+    StopAll,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
+    UnknownOp,
+    BadRequest,
+    /// `spawn` needs exactly one fd; `stop_all` none.
+    FdCount,
+}
+
+impl Refusal {
+    fn code(&self) -> &'static str {
+        match self {
+            Refusal::UnknownOp => "unknown_op",
+            Refusal::BadRequest => "bad_request",
+            Refusal::FdCount => "bad_fd",
+        }
+    }
+}
+
+/// `spawn{id}` + one fd, or `stop_all{}` + no fd. Nothing else is accepted:
+/// the payload holds the id and no other key, so no command, argument or
+/// environment can travel in a request.
+pub fn parse_request(msg: &Message, has_fd: bool) -> Result<Request, Refusal> {
+    let obj = msg.payload.as_object().ok_or(Refusal::BadRequest);
+    match msg.op.as_str() {
+        "spawn" => {
+            let obj = obj?;
+            if obj.len() != 1 {
+                return Err(Refusal::BadRequest);
+            }
+            let id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or(Refusal::BadRequest)?;
+            let id = AppId::parse(id.as_bytes()).map_err(|_| Refusal::BadRequest)?;
+            if !has_fd {
+                return Err(Refusal::FdCount);
+            }
+            Ok(Request::Spawn(id))
+        }
+        "stop_all" => {
+            if !obj?.is_empty() {
+                return Err(Refusal::BadRequest);
+            }
+            if has_fd {
+                return Err(Refusal::FdCount);
+            }
+            Ok(Request::StopAll)
+        }
+        _ => Err(Refusal::UnknownOp),
+    }
+}
+
+/// Only the configured uid may talk to us.
+pub fn peer_allowed(peer_uid: u32, allowed_uid: u32) -> bool {
+    allowed_uid != 0 && peer_uid == allowed_uid
+}
+
+pub struct Daemon<O: Os, L: Launcher> {
+    pub os: O,
+    pub launcher: L,
+    pub procs: Procs,
+    pub allowed_uid: u32,
+}
+
+impl<O: Os, L: Launcher> Daemon<O, L> {
+    pub fn new(os: O, launcher: L, allowed_uid: u32) -> Self {
+        Daemon {
+            os,
+            launcher,
+            procs: Procs::new(MAX_APPS),
+            allowed_uid,
+        }
+    }
+
+    /// Serve until `stop` returns true (checked between poll rounds).
+    /// `sigchld` is a readable fd that signals "some child changed state".
+    pub fn run(&mut self, listener: &UnixListener, sigchld: &OwnedFd, stop: &dyn Fn() -> bool) {
+        let mut conn: Option<Connection> = None;
+        while !stop() {
+            let mut fds = [
+                pollfd(listener.as_raw_fd()),
+                pollfd(sigchld.as_raw_fd()),
+                pollfd(conn.as_ref().map_or(-1, |c| c.stream().as_raw_fd())),
+            ];
+            // SAFETY: three valid pollfds; a negative fd is ignored by poll.
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), 3, 500) };
+            if n <= 0 {
+                continue;
+            }
+            if fds[1].revents != 0 {
+                drain(sigchld);
+                let exited = self.procs.reap(&mut self.os);
+                if let Some(c) = &conn {
+                    for e in &exited {
+                        send_exited(c, e);
+                    }
+                }
+            }
+            if fds[0].revents != 0 {
+                if let Ok((s, _)) = listener.accept() {
+                    match Connection::new(s, IO_TIMEOUT) {
+                        Ok(c) if conn.is_none() && peer_allowed(c.peer().uid, self.allowed_uid) => {
+                            conn = Some(c)
+                        }
+                        // Wrong uid, or a second dispatcher: dropped unanswered.
+                        _ => {}
+                    }
+                }
+            }
+            if fds[2].revents != 0 {
+                let alive = conn.as_ref().is_some_and(|c| self.serve_one(c));
+                if !alive {
+                    conn = None;
+                    self.on_disconnect();
+                }
+            }
+        }
+        self.on_disconnect();
+    }
+
+    /// Dispatcher gone (or daemon stopping): nothing may outlive it.
+    fn on_disconnect(&mut self) {
+        let _ = self
+            .procs
+            .terminate(&mut self.os, Duration::ZERO, &mut |_| {});
+    }
+
+    /// Handle one request. `false` means drop the connection.
+    fn serve_one(&mut self, c: &Connection) -> bool {
+        let Received { message, fd } = match c.receive() {
+            Ok(r) => r,
+            Err(Error::Timeout) | Err(Error::Closed) => return false,
+            Err(_) => return false,
+        };
+        let op = message.op.clone();
+        let reply = match parse_request(&message, fd.is_some()) {
+            Err(r) => c.reply_error(message.id, &op, r.code(), "request refused"),
+            Ok(Request::StopAll) => match self.stop_all(c) {
+                Ok(()) => c.reply(message.id, &op, json!({}), None),
+                Err(()) => c.reply_error(message.id, &op, "stuck", "a group did not die"),
+            },
+            Ok(Request::Spawn(id)) => match self.spawn(&id, fd) {
+                Ok(pid) => c.reply(
+                    message.id,
+                    &op,
+                    json!({ "id": id.as_str(), "pid": pid }),
+                    None,
+                ),
+                Err(e) => c.reply_error(message.id, &op, e.code, "start refused"),
+            },
+        };
+        reply.is_ok()
+    }
+
+    fn spawn(&mut self, id: &AppId, fd: Option<OwnedFd>) -> Result<i32, StartError> {
+        let fd = fd.ok_or(StartError { code: "bad_fd" })?;
+        if self.procs.is_full() {
+            return Err(StartError { code: "busy" });
+        }
+        let pid = self.launcher.start(id, fd)?;
+        self.procs.add(id.as_str(), pid);
+        Ok(pid)
+    }
+
+    fn stop_all(&mut self, c: &Connection) -> Result<(), ()> {
+        self.procs
+            .terminate(&mut self.os, STOP_GRACE, &mut |e| send_exited(c, &e))
+            .map_err(|_| ())
+    }
+}
+
+fn send_exited(c: &Connection, e: &Exited) {
+    let _ = c.send_event(
+        "exited",
+        json!({ "id": e.id, "pid": e.pid, "status": e.status }),
+    );
+}
+
+fn pollfd(fd: i32) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }
+}
+
+/// Empty a non-blocking signalfd.
+fn drain(fd: &OwnedFd) {
+    let mut buf = [0u8; 128];
+    // SAFETY: reading into a local buffer of the length passed.
+    while unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::procs::tests::FakeOs;
+    use albox_ipc::{Client, Kind};
+    use std::collections::VecDeque;
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    fn req(op: &str, payload: Value) -> Message {
+        Message::new(Kind::Request, 1, op, payload)
+    }
+
+    #[test]
+    fn requests_are_id_only() {
+        let id = |s: &str| AppId::parse(s.as_bytes()).unwrap();
+        assert_eq!(
+            parse_request(&req("spawn", json!({"id":"a"})), true),
+            Ok(Request::Spawn(id("a")))
+        );
+        assert_eq!(
+            parse_request(&req("stop_all", json!({})), false),
+            Ok(Request::StopAll)
+        );
+        let bad = [
+            ("spawn", json!({"id":"a","cmd":"/bin/sh"}), true),
+            ("spawn", json!({"id":"a","env":{"X":"1"}}), true),
+            ("spawn", json!({"cmd":"/bin/sh"}), true),
+            ("spawn", json!({"id":"/bin/sh"}), true),
+            ("spawn", json!({"id":"a b"}), true),
+            ("spawn", json!({"id":7}), true),
+            ("spawn", json!({}), true),
+            ("spawn", json!("a"), true),
+            ("spawn", json!({"id":"a"}), false),
+            ("stop_all", json!({"id":"a"}), false),
+            ("stop_all", json!({}), true),
+            ("run", json!({}), false),
+        ];
+        for (op, p, fd) in bad {
+            assert!(parse_request(&req(op, p.clone()), fd).is_err(), "{op} {p}");
+        }
+    }
+
+    #[test]
+    fn peer_uid_only() {
+        assert!(peer_allowed(1001, 1001));
+        assert!(!peer_allowed(1002, 1001));
+        assert!(!peer_allowed(0, 1001));
+        assert!(!peer_allowed(0, 0), "uid 0 is never an allowed client");
+    }
+
+    /// Launcher that hands out pids and never forks.
+    struct FakeLauncher(VecDeque<i32>);
+    impl Launcher for FakeLauncher {
+        fn start(&mut self, _: &AppId, _: OwnedFd) -> Result<i32, StartError> {
+            self.0.pop_front().ok_or(StartError {
+                code: "spawn_failed",
+            })
+        }
+    }
+
+    fn me() -> u32 {
+        // SAFETY: getuid cannot fail.
+        unsafe { libc::getuid() }
+    }
+
+    fn sigfd() -> OwnedFd {
+        let (a, _b) = UnixStream::pair().unwrap();
+        // Never readable; polling it just times out.
+        std::mem::forget(_b);
+        a.into()
+    }
+
+    /// Serve `daemon` on a temp socket in a thread; returns (path, stop flag, join).
+    fn serve(
+        mut daemon: Daemon<FakeOs, FakeLauncher>,
+    ) -> (
+        std::path::PathBuf,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<Daemon<FakeOs, FakeLauncher>>,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "albox-spawn-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.sock");
+        let _ = std::fs::remove_file(&path);
+        let l = UnixListener::bind(&path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let st = stop.clone();
+        let h = std::thread::spawn(move || {
+            let sf = sigfd();
+            daemon.run(&l, &sf, &|| st.load(Ordering::SeqCst));
+            daemon
+        });
+        (path, stop, h)
+    }
+
+    fn spawn_req(c: &mut Client, payload: Value) -> Received {
+        let (fd, _peer) = UnixStream::pair().unwrap();
+        c.request_with_fd("spawn", payload, Some(fd.as_fd()))
+            .unwrap()
+    }
+
+    #[test]
+    fn foreign_uid_is_dropped_and_good_uid_is_served() {
+        let t = Duration::from_secs(2);
+        // Allowed uid is someone else: the connection is closed unanswered.
+        let d = Daemon::new(FakeOs::default(), FakeLauncher(VecDeque::new()), me() + 1);
+        let (path, stop, h) = serve(d);
+        let mut c = Client::connect(&path, t).unwrap();
+        assert!(c.request("stop_all", json!({})).is_err());
+        stop.store(true, Ordering::SeqCst);
+        h.join().unwrap();
+
+        let d = Daemon::new(FakeOs::default(), FakeLauncher(VecDeque::new()), me());
+        let (path, stop, h) = serve(d);
+        let mut c = Client::connect(&path, t).unwrap();
+        let r = c.request("stop_all", json!({})).unwrap();
+        assert_eq!(r.message.kind, Kind::Reply);
+        let r = spawn_req(&mut c, json!({"id":"a","cmd":"x"}));
+        assert_eq!(r.message.kind, Kind::Error);
+        stop.store(true, Ordering::SeqCst);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn disconnect_kills_every_group() {
+        let t = Duration::from_secs(2);
+        let mut os = FakeOs::default();
+        os.app(100, libc::SIGKILL);
+        os.app(101, libc::SIGKILL);
+        let d = Daemon::new(os, FakeLauncher(VecDeque::from([100, 101])), me());
+        let (path, stop, h) = serve(d);
+        let mut c = Client::connect(&path, t).unwrap();
+        for _ in 0..2 {
+            let r = spawn_req(&mut c, json!({"id":"a"}));
+            assert_eq!(r.message.kind, Kind::Reply);
+        }
+        drop(c);
+        std::thread::sleep(Duration::from_millis(700));
+        stop.store(true, Ordering::SeqCst);
+        let d = h.join().unwrap();
+        assert!(d.procs.is_empty());
+        let killed: Vec<_> = d.os.sent.iter().map(|s| (s.1, s.2)).collect();
+        assert_eq!(
+            killed,
+            [(100, libc::SIGKILL), (101, libc::SIGKILL)],
+            "KILL_ON_DISCONNECT (injected table, not a real-uid proof)"
+        );
+    }
+
+    #[test]
+    fn max_apps_is_enforced() {
+        let t = Duration::from_secs(2);
+        let pids = (200..200 + MAX_APPS as i32 + 1).collect();
+        let d = Daemon::new(FakeOs::default(), FakeLauncher(pids), me());
+        let (path, stop, h) = serve(d);
+        let mut c = Client::connect(&path, t).unwrap();
+        for _ in 0..MAX_APPS {
+            let r = spawn_req(&mut c, json!({"id":"a"}));
+            assert_eq!(r.message.kind, Kind::Reply);
+        }
+        let r = spawn_req(&mut c, json!({"id":"a"}));
+        assert_eq!(r.message.kind, Kind::Error);
+        assert_eq!(r.message.payload["code"], "busy");
+        stop.store(true, Ordering::SeqCst);
+        h.join().unwrap();
+    }
+}

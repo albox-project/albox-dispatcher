@@ -13,6 +13,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "albox-spawn"
+version = "0.1.0"
+dependencies = [
+ "albox-ipc",
+ "libc",
+ "serde_json",
+ "spawn-core",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"

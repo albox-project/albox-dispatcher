@@ -1,7 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["spawn-core"]
+members = ["spawn-core", "albox-spawn"]
 
 [workspace.dependencies]
 libc = "0.2"
+serde_json = "1"
 albox-ipc = { git = "https://github.com/albox-project/albox-ipc", rev = "b1ad625" }
+
+[profile.release]
+panic = "abort"
