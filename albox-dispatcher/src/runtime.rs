@@ -512,50 +512,83 @@ impl<C: ControlPeer, S: SpawnPeer> AppControl for SharedState<C, S> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct LauncherFailureInfo {
+    reason: String,
+    detail: Option<String>,
+}
+impl LauncherFailureInfo {
+    fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            detail: None,
+        }
+    }
+    fn mint_client(detail: String) -> Self {
+        Self {
+            reason: "mint_client_failed".into(),
+            detail: Some(detail),
+        }
+    }
+    fn log_line(&self) -> String {
+        match &self.detail {
+            Some(detail) => format!(
+                "DISPATCHER_LAUNCHER_FAILED reason={} detail={detail}",
+                self.reason
+            ),
+            None => format!("DISPATCHER_LAUNCHER_FAILED reason={}", self.reason),
+        }
+    }
+}
+
 fn start_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
     state: &mut DispatcherState<C, S>,
     registry: &mut R,
     registry_budget: Duration,
     spawn_timeout: Duration,
-) -> Result<AppId, String> {
+) -> Result<AppId, LauncherFailureInfo> {
     state
         .spawn
         .stop_all()
-        .map_err(|_| "stop_all_failed".to_owned())?;
+        .map_err(|_| LauncherFailureInfo::new("stop_all_failed"))?;
     state
         .spawn
         .poll_exited()
-        .map_err(|_| "spawn_events_failed".to_owned())?;
+        .map_err(|_| LauncherFailureInfo::new("spawn_events_failed"))?;
     state.slots.clear();
     state.slot_pids.clear();
     state.launcher = None;
     state.restart_at = None;
-    let id_text = registry_id(registry, registry_budget)?;
-    let id = AppId::parse(id_text.as_bytes()).map_err(|_| "registry_corrupt".to_owned())?;
+    let id_text = registry_id(registry, registry_budget).map_err(LauncherFailureInfo::new)?;
+    let id = AppId::parse(id_text.as_bytes())
+        .map_err(|_| LauncherFailureInfo::new("registry_corrupt"))?;
     if state.catalog.find(id.as_str()).is_none() {
-        return Err("unknown_launcher_id".into());
+        return Err(LauncherFailureInfo::new("unknown_launcher_id"));
     }
-    let control = state.control.as_mut().ok_or("control_disconnected")?;
+    let control = state
+        .control
+        .as_mut()
+        .ok_or_else(|| LauncherFailureInfo::new("control_disconnected"))?;
     let fd = control
         .mint_client(id.as_str(), "launcher")
-        .map_err(|_| "mint_client_failed".to_owned())?;
+        .map_err(LauncherFailureInfo::mint_client)?;
     let started = Instant::now();
     let pid = state.spawn.spawn(&id, &fd).map_err(|e| {
-        if started.elapsed() >= spawn_timeout {
-            "spawn_timeout".into()
+        LauncherFailureInfo::new(if started.elapsed() >= spawn_timeout {
+            "spawn_timeout"
         } else {
-            e
-        }
+            &e
+        })
     })?;
     if started.elapsed() > spawn_timeout {
-        return Err("spawn_timeout".into());
+        return Err(LauncherFailureInfo::new("spawn_timeout"));
     }
     state
         .control
         .as_mut()
-        .ok_or("control_disconnected")?
+        .ok_or_else(|| LauncherFailureInfo::new("control_disconnected"))?
         .clear_error()
-        .map_err(|_| "clear_error_failed".to_owned())?;
+        .map_err(|_| LauncherFailureInfo::new("clear_error_failed"))?;
     state.slots.push(id.clone());
     state.slot_pids.insert(id.clone(), pid);
     state.launcher = Some(RunningLauncher {
@@ -571,11 +604,12 @@ fn restart_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
     registry: &mut R,
     registry_budget: Duration,
     spawn_timeout: Duration,
-) -> Result<AppId, String> {
-    let id_text = registry_id(registry, registry_budget)?;
-    let id = AppId::parse(id_text.as_bytes()).map_err(|_| "registry_corrupt".to_owned())?;
+) -> Result<AppId, LauncherFailureInfo> {
+    let id_text = registry_id(registry, registry_budget).map_err(LauncherFailureInfo::new)?;
+    let id = AppId::parse(id_text.as_bytes())
+        .map_err(|_| LauncherFailureInfo::new("registry_corrupt"))?;
     if state.catalog.find(id.as_str()).is_none() {
-        return Err("unknown_launcher_id".into());
+        return Err(LauncherFailureInfo::new("unknown_launcher_id"));
     }
     if state.slots.contains(&id) {
         if let Some(pid) = state.slot_pids.get(&id).copied() {
@@ -587,25 +621,31 @@ fn restart_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
             return Ok(id);
         }
     }
-    let control = state.control.as_mut().ok_or("control_disconnected")?;
+    let control = state
+        .control
+        .as_mut()
+        .ok_or_else(|| LauncherFailureInfo::new("control_disconnected"))?;
     let fd = control
         .mint_client(id.as_str(), "launcher")
-        .map_err(|_| "mint_client_failed".to_owned())?;
+        .map_err(LauncherFailureInfo::mint_client)?;
     let started = Instant::now();
     let pid = state.spawn.spawn(&id, &fd).map_err(|e| {
-        if started.elapsed() >= spawn_timeout {
-            "spawn_timeout".into()
+        LauncherFailureInfo::new(if started.elapsed() >= spawn_timeout {
+            "spawn_timeout"
         } else {
-            e
-        }
+            &e
+        })
     })?;
     if started.elapsed() > spawn_timeout {
-        return Err("spawn_timeout".into());
+        return Err(LauncherFailureInfo::new("spawn_timeout"));
     }
-    let control = state.control.as_mut().ok_or("control_disconnected")?;
+    let control = state
+        .control
+        .as_mut()
+        .ok_or_else(|| LauncherFailureInfo::new("control_disconnected"))?;
     control
         .clear_error()
-        .map_err(|_| "clear_error_failed".to_owned())?;
+        .map_err(|_| LauncherFailureInfo::new("clear_error_failed"))?;
     state.slots.push(id.clone());
     state.slot_pids.insert(id.clone(), pid);
     state.launcher = Some(RunningLauncher {
@@ -684,10 +724,10 @@ where
         return false;
     }
     state.restart_at = None;
-    if let Err(reason) = restart_launcher_state(state, registry, registry_budget, spawn_timeout) {
-        on_log(&format!("DISPATCHER_LAUNCHER_FAILED reason={reason}"));
+    if let Err(failure) = restart_launcher_state(state, registry, registry_budget, spawn_timeout) {
+        on_log(&failure.log_line());
         if let Some(control) = state.control.as_mut() {
-            let _ = control.show_error(&reason);
+            let _ = control.show_error(&failure.reason);
         }
         handle_launcher_exit(state, now_elapsed, Duration::ZERO);
     }
@@ -752,13 +792,12 @@ pub fn run_until<C, S, R, F, Stop, Log>(
                     Ok(g) => g,
                     Err(_) => return,
                 };
-                if let Err(reason) =
+                if let Err(failure) =
                     start_launcher_state(&mut guard, registry, registry_budget, spawn_timeout)
                 {
-                    let line = format!("DISPATCHER_LAUNCHER_FAILED reason={reason}");
-                    on_log(&line);
+                    on_log(&failure.log_line());
                     if let Some(control) = guard.control.as_mut() {
-                        let _ = control.show_error(&reason);
+                        let _ = control.show_error(&failure.reason);
                     }
                 }
             }
@@ -1606,6 +1645,147 @@ mod tests {
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();
         let _ = Kind::Event;
+    }
+
+    #[test]
+    fn ipc_start_launcher_orders_registry_mint_and_spawn_with_fd() {
+        use albox_ipc::Connection;
+        use std::os::unix::net::UnixListener;
+
+        let root =
+            std::env::temp_dir().join(format!("dispatcher-start-ipc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let control_path = root.join("control.sock");
+        let registry_path = root.join("registry.sock");
+        let spawn_path = root.join("spawn.sock");
+        let control_listener = UnixListener::bind(&control_path).unwrap();
+        let registry_listener = UnixListener::bind(&registry_path).unwrap();
+        let spawn_listener = UnixListener::bind(&spawn_path).unwrap();
+        let spawn_ops = Arc::new(Mutex::new(Vec::new()));
+        let spawn_ops_thread = spawn_ops.clone();
+        let (client_fd, _client_peer) = UnixStream::pair().unwrap();
+        let client_fd: OwnedFd = client_fd.into();
+        let control_thread = std::thread::spawn(move || {
+            let (stream, _) = control_listener.accept().unwrap();
+            let connection = Connection::new(stream, Duration::from_secs(2)).unwrap();
+            connection.send_event("ready", json!({"epoch":7})).unwrap();
+            let request = connection.receive().unwrap();
+            assert_eq!(request.message.op, "mint_client");
+            assert_eq!(request.message.payload["label"], "launcher");
+            assert_eq!(request.message.payload["kind"], "launcher");
+            connection
+                .reply(
+                    request.message.id,
+                    &request.message.op,
+                    json!({}),
+                    Some(client_fd.as_fd()),
+                )
+                .unwrap();
+            let request = connection.receive().unwrap();
+            assert_eq!(request.message.op, "clear_error");
+            connection
+                .reply(request.message.id, &request.message.op, json!({}), None)
+                .unwrap();
+        });
+        let registry_thread = std::thread::spawn(move || {
+            let (stream, _) = registry_listener.accept().unwrap();
+            let connection = Connection::new(stream, Duration::from_secs(2)).unwrap();
+            let request = connection.receive().unwrap();
+            assert_eq!(request.message.op, "get");
+            assert_eq!(request.message.payload["key"], "launcher_id");
+            connection
+                .reply(
+                    request.message.id,
+                    &request.message.op,
+                    json!({"value":"launcher"}),
+                    None,
+                )
+                .unwrap();
+        });
+        let spawn_thread = std::thread::spawn(move || {
+            let (stream, _) = spawn_listener.accept().unwrap();
+            let connection = Connection::new(stream, Duration::from_secs(2)).unwrap();
+            let stop = connection.receive().unwrap();
+            assert_eq!(stop.message.op, "stop_all");
+            spawn_ops_thread.lock().unwrap().push("stop_all".to_owned());
+            connection
+                .reply(stop.message.id, &stop.message.op, json!({}), None)
+                .unwrap();
+            let request = connection.receive().unwrap();
+            assert_eq!(request.message.op, "spawn");
+            assert_eq!(request.message.payload["id"], "launcher");
+            assert!(
+                request.fd.is_some(),
+                "spawn must receive the minted compositor fd"
+            );
+            spawn_ops_thread.lock().unwrap().push("spawn_fd".to_owned());
+            connection
+                .reply(
+                    request.message.id,
+                    &request.message.op,
+                    json!({"pid":42}),
+                    None,
+                )
+                .unwrap();
+        });
+
+        let mut control = IpcControl::connect(&control_path).unwrap();
+        assert_eq!(control.ready().unwrap(), 7);
+        let mut registry = IpcRegistry::new(registry_path);
+        let mut spawn = IpcSpawn::new(spawn_path, Duration::from_secs(2));
+        let id = start_launcher(
+            &mut control,
+            &mut registry,
+            &mut spawn,
+            &catalog(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(id.as_str(), "launcher");
+        assert_eq!(*spawn_ops.lock().unwrap(), ["stop_all", "spawn_fd"]);
+        control_thread.join().unwrap();
+        registry_thread.join().unwrap();
+        spawn_thread.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        println!("IPC_START_LAUNCHER_FD_FLOW PASS");
+    }
+
+    #[test]
+    fn mint_failure_log_preserves_inner_detail_and_public_reason() {
+        let mut state = DispatcherState::new(catalog(), FakeSpawn::default());
+        state.control = Some(FakeControl {
+            fail_mint: true,
+            fail_error: None,
+            calls: vec![],
+            ready: VecDeque::new(),
+            poll_count: None,
+            recorder: None,
+        });
+        let mut registry = registry(Ok("launcher".into()));
+        let mut logs = Vec::new();
+        state.restart_at = Some(Instant::now());
+        try_scheduled_restart(
+            &mut state,
+            &mut registry,
+            Duration::from_millis(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            |line| logs.push(line.to_owned()),
+        );
+        assert_eq!(
+            logs[0],
+            "DISPATCHER_LAUNCHER_FAILED reason=mint_client_failed detail=failed"
+        );
+        assert!(state
+            .control
+            .as_ref()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|call| call == "error:mint_client_failed"));
+        println!("MINT_FAILURE_DETAIL_LOG PASS");
     }
 
     #[test]
