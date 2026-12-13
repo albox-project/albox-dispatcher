@@ -1,11 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["spawn-core", "albox-spawn"]
+members = ["spawn-core", "albox-spawn", "fixtures/launcher-fixture"]
 
 [workspace.dependencies]
 libc = "0.2"
 serde_json = "1"
 albox-ipc = { git = "https://github.com/albox-project/albox-ipc", rev = "b1ad625" }
+wayland-client = "=0.31.15"
+wayland-protocols = { version = "=0.32.13", features = ["client"] }
 
 [profile.release]
 panic = "abort"

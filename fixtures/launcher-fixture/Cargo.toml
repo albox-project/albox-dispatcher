@@ -1,0 +1,11 @@
+[package]
+name = "launcher-fixture"
+version = "0.1.0"
+edition = "2021"
+license = "Unlicense"
+publish = false
+
+[dependencies]
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+rustix = { version = "=0.38.44", features = ["fs"] }
