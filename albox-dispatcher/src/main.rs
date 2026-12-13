@@ -7,10 +7,29 @@ use albox_dispatcher::{
     Catalog,
 };
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
 
+static STOP: AtomicBool = AtomicBool::new(false);
+extern "C" fn request_stop(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
 fn main() {
+    // SAFETY: handler only sets an atomic flag and uses no non-signal-safe APIs.
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            request_stop as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            request_stop as *const () as libc::sighandler_t,
+        );
+    }
     let control_path = env_path("ALBOX_COMPOSITOR_CONTROL", runtime::CONTROL_SOCKET);
     let registry_path = env_path("ALBOX_REGISTRY_SOCKET", runtime::REGISTRY_SOCKET);
     let spawn_path = env_path("ALBOX_SPAWN_SOCKET", runtime::SPAWN_SOCKET);
@@ -41,6 +60,7 @@ fn main() {
         &mut registry,
         registry_budget,
         spawn_timeout,
+        || STOP.load(Ordering::SeqCst),
     );
 }
 fn env_path(name: &str, fallback: &str) -> PathBuf {

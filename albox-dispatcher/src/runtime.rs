@@ -1,10 +1,15 @@
 //! Launcher startup orchestration and injectable control seams.
 use crate::ipc::AppControl;
 use crate::Catalog;
-use albox_ipc::{Client, Connection, Error as IpcError, Kind, Message, Server};
+use albox_ipc::{
+    recv_message, send_message, Client, Connection, Deadline, Error as IpcError, Kind, Message,
+    Received, Server, MAX_REPLY_LEN, MAX_REQUEST_LEN,
+};
 use serde_json::{json, Value};
 use spawn_core::AppId;
-use std::os::fd::{AsFd, OwnedFd};
+use std::collections::{HashMap, VecDeque};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,6 +24,14 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_DELAY: Duration = Duration::from_millis(50);
 const POLL_TIMEOUT: Duration = Duration::from_millis(50);
 const SERVER_TIMEOUT: Duration = Duration::from_secs(2);
+pub const LAUNCHER_BACKOFF: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+];
+pub const LAUNCHER_FAST_FAILURE_UPTIME: Duration = Duration::from_secs(10);
+pub const LAUNCHER_CRASH_WINDOW: Duration = Duration::from_secs(60);
+pub const LAUNCHER_CRASH_LIMIT: usize = 3;
 
 /// Injectable peer interfaces keep lifecycle ordering testable without root.
 pub trait ControlPeer {
@@ -38,9 +51,18 @@ impl<T: RegistryPeer + ?Sized> RegistryPeer for Box<T> {
         (**self).launcher_id()
     }
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exited {
+    pub id: AppId,
+    pub pid: i32,
+    pub status: i32,
+}
 pub trait SpawnPeer {
     fn stop_all(&mut self) -> Result<(), String>;
-    fn spawn(&mut self, id: &AppId, fd: &OwnedFd) -> Result<(), String>;
+    fn spawn(&mut self, id: &AppId, fd: &OwnedFd) -> Result<i32, String>;
+    fn poll_exited(&mut self) -> Result<Vec<Exited>, String> {
+        Ok(Vec::new())
+    }
 }
 
 pub struct IpcControl {
@@ -141,39 +163,160 @@ impl RegistryPeer for IpcRegistry {
 pub struct IpcSpawn {
     path: PathBuf,
     timeout: Duration,
+    connection: Option<Connection>,
+    next_id: u64,
+    events: VecDeque<Exited>,
 }
 impl IpcSpawn {
     pub fn new(path: PathBuf, timeout: Duration) -> Self {
-        Self { path, timeout }
+        Self {
+            path,
+            timeout,
+            connection: None,
+            next_id: 1,
+            events: VecDeque::new(),
+        }
     }
-    fn connect(&self) -> Result<Client, String> {
-        Client::connect(&self.path, self.timeout).map_err(|e| e.to_string())
+    fn connect(&mut self) -> Result<&mut Connection, String> {
+        if self.connection.is_none() {
+            let stream = UnixStream::connect(&self.path).map_err(|e| e.to_string())?;
+            self.connection =
+                Some(Connection::new(stream, self.timeout).map_err(|e| e.to_string())?);
+        }
+        Ok(self.connection.as_mut().expect("connection installed"))
+    }
+    fn request(
+        &mut self,
+        op: &str,
+        payload: Value,
+        fd: Option<std::os::fd::BorrowedFd<'_>>,
+    ) -> Result<Received, String> {
+        let result = self.request_frame(op, payload, fd);
+        if result.is_err() {
+            self.connection = None;
+        }
+        result
+    }
+    fn request_frame(
+        &mut self,
+        op: &str,
+        payload: Value,
+        fd: Option<std::os::fd::BorrowedFd<'_>>,
+    ) -> Result<Received, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let timeout = self.timeout;
+        {
+            let conn = self.connect()?;
+            send_message(
+                conn.stream(),
+                Message::new(Kind::Request, id, op, payload),
+                MAX_REQUEST_LEN,
+                fd,
+                Deadline::after(timeout),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        loop {
+            let received = {
+                let conn = self.connection.as_mut().expect("connection installed");
+                recv_message(conn.stream(), MAX_REPLY_LEN, Deadline::after(timeout))
+                    .map_err(|e| e.to_string())?
+            };
+            match received.message.kind {
+                Kind::Event => self.events.push_back(parse_exited(received)?),
+                Kind::Reply | Kind::Error if received.message.id == id => return Ok(received),
+                _ => return Err("spawn_protocol_error".into()),
+            }
+        }
+    }
+    fn drain_events(&mut self) -> Result<(), String> {
+        let Some(conn) = self.connection.as_mut() else {
+            return Ok(());
+        };
+        let fd = conn.stream().as_raw_fd();
+        loop {
+            let mut pollfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll receives one valid descriptor and initialized pollfd.
+            let result = unsafe { libc::poll(&mut pollfd, 1, 0) };
+            if result < 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            if result == 0 {
+                break;
+            }
+            match recv_message(conn.stream(), MAX_REPLY_LEN, Deadline::after(self.timeout)) {
+                Ok(received) if received.message.kind == Kind::Event => {
+                    self.events.push_back(parse_exited(received)?)
+                }
+                Ok(_) => return Err("spawn_unexpected_frame".into()),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(())
     }
 }
+fn parse_exited(received: Received) -> Result<Exited, String> {
+    let m = received.message;
+    if m.kind != Kind::Event || m.id != 0 || m.op != "exited" || m.fd {
+        return Err("spawn_protocol_error".into());
+    }
+    let id = m
+        .payload
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or("bad_exited_event")?;
+    let id = AppId::parse(id.as_bytes()).map_err(|_| "bad_exited_event")?;
+    let pid = m
+        .payload
+        .get("pid")
+        .and_then(Value::as_i64)
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or("bad_exited_event")?;
+    let status = m
+        .payload
+        .get("status")
+        .and_then(Value::as_i64)
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or("bad_exited_event")?;
+    Ok(Exited { id, pid, status })
+}
+
 impl SpawnPeer for IpcSpawn {
     fn stop_all(&mut self) -> Result<(), String> {
-        let reply = self
-            .connect()?
-            .request("stop_all", json!({}))
-            .map_err(|e| e.to_string())?;
+        let reply = self.request("stop_all", json!({}), None)?;
         if reply.message.kind == Kind::Reply {
             Ok(())
         } else {
             Err(error_code(&reply.message))
         }
     }
-    fn spawn(&mut self, id: &AppId, fd: &OwnedFd) -> Result<(), String> {
-        let mut client = self.connect()?;
-        let reply = client
-            .request_with_fd("spawn", json!({"id":id.as_str()}), Some(fd.as_fd()))
-            .map_err(|e| e.to_string())?;
-        if reply.message.kind == Kind::Reply {
-            Ok(())
-        } else {
-            Err(error_code(&reply.message))
+    fn spawn(&mut self, id: &AppId, fd: &OwnedFd) -> Result<i32, String> {
+        let reply = self.request("spawn", json!({"id":id.as_str()}), Some(fd.as_fd()))?;
+        if reply.message.kind != Kind::Reply {
+            return Err(error_code(&reply.message));
         }
+        reply
+            .message
+            .payload
+            .get("pid")
+            .and_then(Value::as_i64)
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| "spawn_bad_reply".into())
+    }
+    fn poll_exited(&mut self) -> Result<Vec<Exited>, String> {
+        if let Err(error) = self.drain_events() {
+            self.connection = None;
+            return Err(error);
+        }
+        Ok(self.events.drain(..).collect())
     }
 }
+
 fn error_code(message: &Message) -> String {
     message
         .payload
@@ -244,12 +387,86 @@ fn registry_id<R: RegistryPeer + ?Sized>(
     }
 }
 
+#[derive(Debug, Clone)]
+struct RunningLauncher {
+    id: AppId,
+    pid: i32,
+    started: Instant,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherFailure {
+    RestartAfter(Duration),
+    CrashLoop,
+}
+pub trait Sleeper {
+    fn sleep(&mut self, duration: Duration);
+}
+#[derive(Debug)]
+pub struct LauncherSupervisor {
+    epoch: Instant,
+    fast_failures: VecDeque<Duration>,
+    backoff_index: usize,
+    disabled: bool,
+}
+impl Default for LauncherSupervisor {
+    fn default() -> Self {
+        Self {
+            epoch: Instant::now(),
+            fast_failures: VecDeque::new(),
+            backoff_index: 0,
+            disabled: false,
+        }
+    }
+}
+impl LauncherSupervisor {
+    pub fn on_exit(&mut self, uptime: Duration) -> LauncherFailure {
+        self.on_exit_at(self.epoch.elapsed(), uptime)
+    }
+    pub fn on_exit_at(&mut self, now: Duration, uptime: Duration) -> LauncherFailure {
+        if uptime < LAUNCHER_FAST_FAILURE_UPTIME {
+            while self
+                .fast_failures
+                .front()
+                .is_some_and(|at| now.saturating_sub(*at) >= LAUNCHER_CRASH_WINDOW)
+            {
+                self.fast_failures.pop_front();
+            }
+            self.fast_failures.push_back(now);
+        } else {
+            self.fast_failures.clear();
+            if uptime >= LAUNCHER_CRASH_WINDOW {
+                self.backoff_index = 0;
+            }
+        }
+        if self.fast_failures.len() >= LAUNCHER_CRASH_LIMIT {
+            self.disabled = true;
+            return LauncherFailure::CrashLoop;
+        }
+        let delay = LAUNCHER_BACKOFF[self.backoff_index.min(LAUNCHER_BACKOFF.len() - 1)];
+        self.backoff_index = (self.backoff_index + 1).min(LAUNCHER_BACKOFF.len() - 1);
+        LauncherFailure::RestartAfter(delay)
+    }
+    pub fn enabled(&self) -> bool {
+        !self.disabled
+    }
+    fn now(&self) -> Duration {
+        self.epoch.elapsed()
+    }
+    pub fn wait_for_retry(&self, sleeper: &mut impl Sleeper, delay: Duration) {
+        sleeper.sleep(delay);
+    }
+}
+
 /// Shared dispatcher state: the single compositor connection is never duplicated.
 pub struct DispatcherState<C, S> {
     pub catalog: Catalog,
     pub control: Option<C>,
     pub spawn: S,
     pub slots: Vec<AppId>,
+    slot_pids: HashMap<AppId, i32>,
+    launcher: Option<RunningLauncher>,
+    restart_at: Option<Instant>,
+    supervisor: LauncherSupervisor,
 }
 pub type SharedState<C, S> = Arc<Mutex<DispatcherState<C, S>>>;
 impl<C, S> DispatcherState<C, S> {
@@ -259,23 +476,30 @@ impl<C, S> DispatcherState<C, S> {
             control: None,
             spawn,
             slots: Vec::new(),
+            slot_pids: HashMap::new(),
+            launcher: None,
+            restart_at: None,
+            supervisor: LauncherSupervisor::default(),
         }
     }
 }
 impl<C: ControlPeer, S: SpawnPeer> AppControl for SharedState<C, S> {
     fn launch(&mut self, id: &AppId) -> Result<Value, String> {
         let mut state = self.lock().map_err(|_| "dispatcher state poisoned")?;
+        if state.slots.contains(id) {
+            return Ok(json!({"id":id.as_str()}));
+        }
         let control = state.control.as_mut().ok_or("control_disconnected")?;
         let fd = control.mint_client(id.as_str(), "app")?;
-        state.spawn.spawn(id, &fd)?;
-        if !state.slots.contains(id) {
-            state.slots.push(id.clone());
-        }
+        let pid = state.spawn.spawn(id, &fd)?;
+        state.slots.push(id.clone());
+        state.slot_pids.insert(id.clone(), pid);
         Ok(json!({"id":id.as_str()}))
     }
     fn stop(&mut self, id: &AppId) -> Result<Value, String> {
         let mut state = self.lock().map_err(|_| "dispatcher state poisoned")?;
         state.slots.retain(|slot| slot != id);
+        state.slot_pids.remove(id);
         Ok(json!({"id":id.as_str()}))
     }
     fn activate(&mut self, id: &AppId) -> Result<Value, String> {
@@ -298,7 +522,14 @@ fn start_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
         .spawn
         .stop_all()
         .map_err(|_| "stop_all_failed".to_owned())?;
+    state
+        .spawn
+        .poll_exited()
+        .map_err(|_| "spawn_events_failed".to_owned())?;
     state.slots.clear();
+    state.slot_pids.clear();
+    state.launcher = None;
+    state.restart_at = None;
     let id_text = registry_id(registry, registry_budget)?;
     let id = AppId::parse(id_text.as_bytes()).map_err(|_| "registry_corrupt".to_owned())?;
     if state.catalog.find(id.as_str()).is_none() {
@@ -309,7 +540,7 @@ fn start_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
         .mint_client(id.as_str(), "launcher")
         .map_err(|_| "mint_client_failed".to_owned())?;
     let started = Instant::now();
-    state.spawn.spawn(&id, &fd).map_err(|e| {
+    let pid = state.spawn.spawn(&id, &fd).map_err(|e| {
         if started.elapsed() >= spawn_timeout {
             "spawn_timeout".into()
         } else {
@@ -325,7 +556,142 @@ fn start_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
         .ok_or("control_disconnected")?
         .clear_error()
         .map_err(|_| "clear_error_failed".to_owned())?;
+    state.slots.push(id.clone());
+    state.slot_pids.insert(id.clone(), pid);
+    state.launcher = Some(RunningLauncher {
+        id: id.clone(),
+        pid,
+        started: Instant::now(),
+    });
     Ok(id)
+}
+
+fn restart_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
+    state: &mut DispatcherState<C, S>,
+    registry: &mut R,
+    registry_budget: Duration,
+    spawn_timeout: Duration,
+) -> Result<AppId, String> {
+    let id_text = registry_id(registry, registry_budget)?;
+    let id = AppId::parse(id_text.as_bytes()).map_err(|_| "registry_corrupt".to_owned())?;
+    if state.catalog.find(id.as_str()).is_none() {
+        return Err("unknown_launcher_id".into());
+    }
+    if state.slots.contains(&id) {
+        if let Some(pid) = state.slot_pids.get(&id).copied() {
+            state.launcher = Some(RunningLauncher {
+                id: id.clone(),
+                pid,
+                started: Instant::now(),
+            });
+            return Ok(id);
+        }
+    }
+    let control = state.control.as_mut().ok_or("control_disconnected")?;
+    let fd = control
+        .mint_client(id.as_str(), "launcher")
+        .map_err(|_| "mint_client_failed".to_owned())?;
+    let started = Instant::now();
+    let pid = state.spawn.spawn(&id, &fd).map_err(|e| {
+        if started.elapsed() >= spawn_timeout {
+            "spawn_timeout".into()
+        } else {
+            e
+        }
+    })?;
+    if started.elapsed() > spawn_timeout {
+        return Err("spawn_timeout".into());
+    }
+    let control = state.control.as_mut().ok_or("control_disconnected")?;
+    control
+        .clear_error()
+        .map_err(|_| "clear_error_failed".to_owned())?;
+    state.slots.push(id.clone());
+    state.slot_pids.insert(id.clone(), pid);
+    state.launcher = Some(RunningLauncher {
+        id: id.clone(),
+        pid,
+        started: Instant::now(),
+    });
+    Ok(id)
+}
+
+fn handle_launcher_exit<C: ControlPeer, S: SpawnPeer>(
+    state: &mut DispatcherState<C, S>,
+    now: Duration,
+    uptime: Duration,
+) -> LauncherFailure {
+    let failure = state.supervisor.on_exit_at(now, uptime);
+    match failure {
+        LauncherFailure::CrashLoop => {
+            state.restart_at = None;
+            if let Some(control) = state.control.as_mut() {
+                let _ = control.show_error("launcher-crash-loop");
+            }
+        }
+        LauncherFailure::RestartAfter(delay) => state.restart_at = Some(Instant::now() + delay),
+    }
+    failure
+}
+
+fn process_exited<C: ControlPeer, S: SpawnPeer>(
+    state: &mut DispatcherState<C, S>,
+) -> Result<(), String> {
+    let events = match state.spawn.poll_exited() {
+        Ok(events) => events,
+        Err(error) => {
+            let launcher = state.launcher.take();
+            state.slots.clear();
+            state.slot_pids.clear();
+            if let Some(launcher) = launcher {
+                handle_launcher_exit(state, state.supervisor.now(), launcher.started.elapsed());
+            }
+            return Err(error);
+        }
+    };
+    for event in events {
+        if state.slot_pids.get(&event.id) == Some(&event.pid) {
+            state.slot_pids.remove(&event.id);
+            state.slots.retain(|slot| slot != &event.id);
+        }
+        if state
+            .launcher
+            .as_ref()
+            .is_some_and(|l| l.id == event.id && l.pid == event.pid)
+        {
+            let launcher = state.launcher.take().expect("launcher matched");
+            handle_launcher_exit(state, state.supervisor.now(), launcher.started.elapsed());
+        }
+    }
+    Ok(())
+}
+
+fn try_scheduled_restart<C, S, R, L>(
+    state: &mut DispatcherState<C, S>,
+    registry: &mut R,
+    registry_budget: Duration,
+    spawn_timeout: Duration,
+    now_elapsed: Duration,
+    mut on_log: L,
+) -> bool
+where
+    C: ControlPeer,
+    S: SpawnPeer,
+    R: RegistryPeer,
+    L: FnMut(&str),
+{
+    if !state.supervisor.enabled() || state.restart_at.is_none_or(|at| Instant::now() < at) {
+        return false;
+    }
+    state.restart_at = None;
+    if let Err(reason) = restart_launcher_state(state, registry, registry_budget, spawn_timeout) {
+        on_log(&format!("DISPATCHER_LAUNCHER_FAILED reason={reason}"));
+        if let Some(control) = state.control.as_mut() {
+            let _ = control.show_error(&reason);
+        }
+        handle_launcher_exit(state, now_elapsed, Duration::ZERO);
+    }
+    true
 }
 
 /// Run one connection through ready epochs and idle polls, releasing the state lock between polls.
@@ -409,6 +775,18 @@ pub fn run_until<C, S, R, F, Stop, Log>(
                         Ok(g) => g,
                         Err(_) => return,
                     };
+                    if let Err(e) = process_exited(&mut guard) {
+                        on_log(&format!("dispatcher spawn event failed: {e}"));
+                    }
+                    let now_elapsed = guard.supervisor.now();
+                    try_scheduled_restart(
+                        &mut guard,
+                        registry,
+                        registry_budget,
+                        spawn_timeout,
+                        now_elapsed,
+                        &mut on_log,
+                    );
                     match guard.control.as_mut() {
                         Some(control) => control.poll_ready(),
                         None => Err("control disconnected".into()),
@@ -435,21 +813,30 @@ pub fn run_until<C, S, R, F, Stop, Log>(
             guard.control = None;
         }
     }
+    if let Ok(mut guard) = state.lock() {
+        let _ = guard.spawn.stop_all();
+        guard.slots.clear();
+        guard.slot_pids.clear();
+        guard.launcher = None;
+        guard.restart_at = None;
+        guard.control = None;
+    }
 }
 
 /// Production reconnect loop.
-pub fn run<C, S, R, F>(
+pub fn run<C, S, R, F, Stop>(
     state: &SharedState<C, S>,
     connect: F,
     registry: &mut R,
     registry_budget: Duration,
     spawn_timeout: Duration,
-) -> !
-where
+    should_stop: Stop,
+) where
     C: ControlPeer,
     S: SpawnPeer,
     R: RegistryPeer,
     F: FnMut() -> Result<C, String>,
+    Stop: FnMut() -> bool,
 {
     run_until(
         state,
@@ -457,12 +844,9 @@ where
         registry,
         registry_budget,
         spawn_timeout,
-        || false,
+        should_stop,
         |line| eprintln!("{line}"),
     );
-    loop {
-        std::thread::sleep(Duration::from_secs(3600));
-    }
 }
 
 /// Bind and serve dispatcher requests until the caller terminates this thread.
@@ -644,6 +1028,7 @@ mod tests {
         live: usize,
         fail: bool,
         delay: Duration,
+        exited: VecDeque<Exited>,
     }
     impl SpawnPeer for FakeSpawn {
         fn stop_all(&mut self) -> Result<(), String> {
@@ -651,7 +1036,7 @@ mod tests {
             self.live = 0;
             Ok(())
         }
-        fn spawn(&mut self, id: &AppId, _fd: &OwnedFd) -> Result<(), String> {
+        fn spawn(&mut self, id: &AppId, _fd: &OwnedFd) -> Result<i32, String> {
             self.calls.push(format!("spawn:{}", id.as_str()));
             if !self.delay.is_zero() {
                 std::thread::sleep(self.delay);
@@ -660,7 +1045,10 @@ mod tests {
                 return Err("spawn_failed".into());
             }
             self.live += 1;
-            Ok(())
+            Ok(self.live as i32)
+        }
+        fn poll_exited(&mut self) -> Result<Vec<Exited>, String> {
+            Ok(self.exited.drain(..).collect())
         }
     }
     fn registry(value: Result<String, String>) -> FakeRegistry {
@@ -898,9 +1286,15 @@ mod tests {
         let g = state.lock().unwrap();
         assert_eq!(
             g.spawn.calls,
-            ["stop_all", "spawn:launcher", "stop_all", "spawn:launcher"]
+            [
+                "stop_all",
+                "spawn:launcher",
+                "stop_all",
+                "spawn:launcher",
+                "stop_all"
+            ]
         );
-        assert_eq!(g.spawn.live, 1);
+        assert_eq!(g.spawn.live, 0);
         assert!(g.slots.is_empty());
         assert!(g.control.is_none());
         println!("NEW_EPOCH_RESTARTS_FLOW PASS");
@@ -944,9 +1338,15 @@ mod tests {
         let g = state.lock().unwrap();
         assert_eq!(
             g.spawn.calls,
-            ["stop_all", "spawn:launcher", "stop_all", "spawn:launcher"]
+            [
+                "stop_all",
+                "spawn:launcher",
+                "stop_all",
+                "spawn:launcher",
+                "stop_all"
+            ]
         );
-        assert_eq!(g.spawn.live, 1);
+        assert_eq!(g.spawn.live, 0);
     }
 
     #[test]
@@ -998,6 +1398,214 @@ mod tests {
         // Thread has an intentionally long-lived service loop; detach it after exercising its socket.
         drop(thread);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn launcher_backoff_and_crash_loop_markers() {
+        let mut supervisor = LauncherSupervisor::default();
+        assert_eq!(
+            supervisor.on_exit_at(Duration::from_secs(1), Duration::from_secs(1)),
+            LauncherFailure::RestartAfter(Duration::from_millis(250))
+        );
+        assert_eq!(
+            supervisor.on_exit_at(Duration::from_secs(2), Duration::from_secs(1)),
+            LauncherFailure::RestartAfter(Duration::from_secs(1))
+        );
+        assert_eq!(
+            supervisor.on_exit_at(Duration::from_secs(3), Duration::from_secs(1)),
+            LauncherFailure::CrashLoop
+        );
+        assert!(!supervisor.enabled());
+        let mut progression = LauncherSupervisor::default();
+        assert_eq!(
+            progression.on_exit_at(Duration::from_secs(1), Duration::from_secs(10)),
+            LauncherFailure::RestartAfter(Duration::from_millis(250))
+        );
+        assert_eq!(
+            progression.on_exit_at(Duration::from_secs(2), Duration::from_secs(10)),
+            LauncherFailure::RestartAfter(Duration::from_secs(1))
+        );
+        assert_eq!(
+            progression.on_exit_at(Duration::from_secs(3), Duration::from_secs(10)),
+            LauncherFailure::RestartAfter(Duration::from_secs(5))
+        );
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        struct Recorder(Arc<Mutex<Vec<Duration>>>);
+        impl Sleeper for Recorder {
+            fn sleep(&mut self, d: Duration) {
+                self.0.lock().unwrap().push(d);
+            }
+        }
+        let mut sleeper = Recorder(calls.clone());
+        supervisor.wait_for_retry(&mut sleeper, Duration::from_millis(250));
+        assert_eq!(*calls.lock().unwrap(), [Duration::from_millis(250)]);
+
+        let mut ctl = FakeControl {
+            fail_mint: false,
+            fail_error: None,
+            calls: vec![],
+            ready: VecDeque::new(),
+            poll_count: None,
+            recorder: None,
+        };
+        let mut state = DispatcherState::new(catalog(), FakeSpawn::default());
+        state.control = Some(ctl);
+        for t in 1..=3 {
+            handle_launcher_exit(&mut state, Duration::from_secs(t), Duration::from_secs(1));
+        }
+        ctl = state.control.take().unwrap();
+        assert!(ctl.calls.contains(&"error:launcher-crash-loop".to_owned()));
+        println!("LAUNCHER_BACKOFF PASS");
+        println!("LAUNCHER_CRASH_LOOP_ERROR PASS");
+    }
+
+    #[test]
+    fn restart_failure_uses_backoff_and_triggers_crash_loop() {
+        let mut state = DispatcherState::new(catalog(), FakeSpawn::default());
+        state.control = Some(FakeControl {
+            fail_mint: true,
+            fail_error: None,
+            calls: vec![],
+            ready: VecDeque::new(),
+            poll_count: None,
+            recorder: None,
+        });
+        let mut reg = registry(Ok("launcher".into()));
+        let mut logs = Vec::new();
+
+        for attempt in 1..=3 {
+            state.restart_at = Some(Instant::now());
+            assert!(try_scheduled_restart(
+                &mut state,
+                &mut reg,
+                Duration::from_millis(1),
+                Duration::from_secs(1),
+                Duration::from_secs(attempt),
+                |line| logs.push(line.to_owned()),
+            ));
+            if attempt < 3 {
+                assert!(state.restart_at.is_some());
+            }
+        }
+        assert!(state.supervisor.disabled);
+        assert!(state.restart_at.is_none());
+        assert_eq!(state.supervisor.backoff_index, 2);
+        assert_eq!(reg.calls, 3);
+        let control = state.control.as_ref().unwrap();
+        assert_eq!(
+            control
+                .calls
+                .iter()
+                .filter(|c| c.as_str() == "error:mint_client_failed")
+                .count(),
+            3
+        );
+        assert!(control
+            .calls
+            .iter()
+            .any(|c| c == "error:launcher-crash-loop"));
+        assert_eq!(logs.len(), 3);
+
+        state.restart_at = Some(Instant::now());
+        assert!(!try_scheduled_restart(
+            &mut state,
+            &mut reg,
+            Duration::from_millis(1),
+            Duration::from_secs(1),
+            Duration::from_secs(4),
+            |_| {},
+        ));
+        assert_eq!(reg.calls, 3, "disabled crash loop must not retry");
+    }
+
+    #[test]
+    fn app_one_instance_and_reap_cycles() {
+        let c = catalog();
+        let mut state: SharedState<FakeControl, FakeSpawn> =
+            Arc::new(Mutex::new(DispatcherState::new(c, FakeSpawn::default())));
+        state.lock().unwrap().control = Some(FakeControl {
+            fail_mint: false,
+            fail_error: None,
+            calls: vec![],
+            ready: VecDeque::new(),
+            poll_count: None,
+            recorder: None,
+        });
+        let id = AppId::parse(b"launcher").unwrap();
+        state.launch(&id).unwrap();
+        state.launch(&id).unwrap();
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .spawn
+                .calls
+                .iter()
+                .filter(|c| c.as_str() == "spawn:launcher")
+                .count(),
+            1
+        );
+        println!("APP_ONE_INSTANCE PASS");
+        for _ in 0..100 {
+            let pid = *state.lock().unwrap().slot_pids.get(&id).unwrap();
+            state.lock().unwrap().spawn.exited.push_back(Exited {
+                id: id.clone(),
+                pid,
+                status: 0,
+            });
+            process_exited(&mut state.lock().unwrap()).unwrap();
+            assert!(state.lock().unwrap().slots.is_empty());
+            state.launch(&id).unwrap();
+        }
+        assert_eq!(state.lock().unwrap().slots.len(), 1);
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .spawn
+                .calls
+                .iter()
+                .filter(|c| c.as_str() == "spawn:launcher")
+                .count(),
+            101
+        );
+        println!("APP_REAP PASS");
+    }
+
+    #[test]
+    fn spawn_connection_buffers_exit_event_before_reply() {
+        use albox_ipc::{Connection, Kind};
+        use std::os::unix::net::UnixListener;
+        let path = std::env::temp_dir().join(format!(
+            "dispatcher-spawn-events-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let conn = Connection::new(stream, Duration::from_secs(2)).unwrap();
+            let req = conn.receive().unwrap();
+            conn.send_event("exited", json!({"id":"launcher","pid":77,"status":0}))
+                .unwrap();
+            conn.reply(req.message.id, &req.message.op, json!({}), None)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        let mut spawn = IpcSpawn::new(path.clone(), Duration::from_secs(2));
+        spawn.stop_all().unwrap();
+        let got = spawn.poll_exited().unwrap();
+        assert_eq!(
+            got,
+            [Exited {
+                id: AppId::parse(b"launcher").unwrap(),
+                pid: 77,
+                status: 0
+            }]
+        );
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+        let _ = Kind::Event;
     }
 
     #[test]
