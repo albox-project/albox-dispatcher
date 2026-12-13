@@ -958,13 +958,17 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     fn catalog() -> Catalog {
+        catalog_for_id("launcher")
+    }
+
+    fn catalog_for_id(app_id: &str) -> Catalog {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "dispatcher-runtime-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        let app = root.join("launcher");
+        let app = root.join(app_id);
         std::fs::create_dir_all(&app).unwrap();
         let command = app.join("run");
         std::fs::write(&command, "#!/bin/sh\n").unwrap();
@@ -973,7 +977,7 @@ mod tests {
         std::fs::write(
             app.join("app.toml"),
             format!(
-                "id='launcher'\nname='Launcher'\nicon='i'\ncommand='{}'\n",
+                "id='{app_id}'\nname='Launcher'\nicon='i'\ncommand='{}'\n",
                 command.display()
             ),
         )
@@ -1672,7 +1676,7 @@ mod tests {
             connection.send_event("ready", json!({"epoch":7})).unwrap();
             let request = connection.receive().unwrap();
             assert_eq!(request.message.op, "mint_client");
-            assert_eq!(request.message.payload["label"], "launcher");
+            assert_eq!(request.message.payload["label"], "launcher-fixture");
             assert_eq!(request.message.payload["kind"], "launcher");
             connection
                 .reply(
@@ -1698,7 +1702,7 @@ mod tests {
                 .reply(
                     request.message.id,
                     &request.message.op,
-                    json!({"value":"launcher"}),
+                    json!({"value":"launcher-fixture"}),
                     None,
                 )
                 .unwrap();
@@ -1712,44 +1716,45 @@ mod tests {
             connection
                 .reply(stop.message.id, &stop.message.op, json!({}), None)
                 .unwrap();
-            let request = connection.receive().unwrap();
-            assert_eq!(request.message.op, "spawn");
-            assert_eq!(request.message.payload["id"], "launcher");
+            connection
+                .send_event("exited", json!({"id":"stale-app", "pid":9, "status":0}))
+                .unwrap();
+            let spawn = connection.receive().unwrap();
+            assert_eq!(spawn.message.op, "spawn");
+            assert_eq!(spawn.message.payload["id"], "launcher-fixture");
             assert!(
-                request.fd.is_some(),
+                spawn.fd.is_some(),
                 "spawn must receive the minted compositor fd"
             );
             spawn_ops_thread.lock().unwrap().push("spawn_fd".to_owned());
             connection
-                .reply(
-                    request.message.id,
-                    &request.message.op,
-                    json!({"pid":42}),
-                    None,
-                )
+                .reply(spawn.message.id, &spawn.message.op, json!({"pid":42}), None)
                 .unwrap();
         });
 
         let mut control = IpcControl::connect(&control_path).unwrap();
         assert_eq!(control.ready().unwrap(), 7);
+        let mut state = DispatcherState::new(
+            catalog_for_id("launcher-fixture"),
+            IpcSpawn::new(spawn_path, Duration::from_secs(2)),
+        );
+        state.control = Some(control);
         let mut registry = IpcRegistry::new(registry_path);
-        let mut spawn = IpcSpawn::new(spawn_path, Duration::from_secs(2));
-        let id = start_launcher(
-            &mut control,
+        let id = start_launcher_state(
+            &mut state,
             &mut registry,
-            &mut spawn,
-            &catalog(),
             Duration::from_secs(1),
             Duration::from_secs(1),
         )
         .unwrap();
-        assert_eq!(id.as_str(), "launcher");
+        assert_eq!(id.as_str(), "launcher-fixture");
+        assert_eq!(state.slots, [id]);
         assert_eq!(*spawn_ops.lock().unwrap(), ["stop_all", "spawn_fd"]);
         control_thread.join().unwrap();
         registry_thread.join().unwrap();
         spawn_thread.join().unwrap();
         std::fs::remove_dir_all(root).unwrap();
-        println!("IPC_START_LAUNCHER_FD_FLOW PASS");
+        println!("IPC_START_LAUNCHER_STATE_FD_FLOW PASS");
     }
 
     #[test]
