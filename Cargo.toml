@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["spawn-core", "albox-spawn", "fixtures/launcher-fixture"]
+members = ["spawn-core", "albox-spawn", "fixtures/launcher-fixture", "dev/fake-registry"]
 
 [workspace.dependencies]
 libc = "0.2"
