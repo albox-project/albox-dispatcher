@@ -1,0 +1,4 @@
+# apps
+launcher	/usr/apps/launcher/bin/launcher
+moon	/usr/apps/moon/run	--fullscreen	--x=1
+

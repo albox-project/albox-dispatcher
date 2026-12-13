@@ -2,6 +2,8 @@
 //! Started by init, never setuid. See `launch.rs` for the exec path.
 
 mod daemon;
+#[cfg(test)]
+mod fuzz;
 mod launch;
 mod procs;
 

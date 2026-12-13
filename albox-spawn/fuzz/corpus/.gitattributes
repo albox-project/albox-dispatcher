@@ -1,0 +1,2 @@
+# Corpus files are raw test inputs: trailing blanks, CR, NUL and odd EOLs are the point.
+* -whitespace -text
