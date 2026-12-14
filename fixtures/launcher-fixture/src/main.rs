@@ -202,7 +202,7 @@ fn create_shared_buffer() -> Result<File, std::io::Error> {
     }
     rustix::fs::fcntl_add_seals(
         &file,
-        rustix::fs::SealFlags::GROW | rustix::fs::SealFlags::SHRINK | rustix::fs::SealFlags::WRITE,
+        rustix::fs::SealFlags::GROW | rustix::fs::SealFlags::SHRINK,
     )?;
     Ok(file)
 }
@@ -340,10 +340,18 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustix::fs::{fcntl_get_seals, SealFlags};
+    use rustix::{
+        cmsg_space,
+        fs::{fcntl_get_seals, SealFlags},
+        io::{IoSlice, IoSliceMut},
+        net::{
+            recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags,
+            SendAncillaryBuffer, SendAncillaryMessage,
+        },
+    };
     use std::{
         io::{Read, Write},
-        os::unix::net::UnixStream,
+        os::{fd::AsRawFd, unix::net::UnixStream},
         sync::{Arc, Mutex},
         thread,
         time::Duration,
@@ -433,6 +441,58 @@ mod tests {
     }
 
     #[test]
+    fn shared_buffer_fd_mmaps_read_write_shared_over_unix_socket() {
+        let file = create_shared_buffer().unwrap();
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let fds = [file.as_fd()];
+        let mut send_space = [0; cmsg_space!(ScmRights(1))];
+        let mut send_control = SendAncillaryBuffer::new(&mut send_space);
+        assert!(send_control.push(SendAncillaryMessage::ScmRights(&fds)));
+        let payload = [0u8];
+        sendmsg(
+            &sender,
+            &[IoSlice::new(&payload)],
+            &mut send_control,
+            rustix::net::SendFlags::empty(),
+        )
+        .unwrap();
+
+        let mut received_byte = [0u8];
+        let mut iov = [IoSliceMut::new(&mut received_byte)];
+        let mut recv_space = [0; cmsg_space!(ScmRights(1))];
+        let mut recv_control = RecvAncillaryBuffer::new(&mut recv_space);
+        recvmsg(
+            &receiver,
+            &mut iov,
+            &mut recv_control,
+            RecvFlags::CMSG_CLOEXEC,
+        )
+        .unwrap();
+        let received = recv_control
+            .drain()
+            .find_map(|message| match message {
+                RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
+                _ => None,
+            })
+            .expect("receive shared buffer fd over Unix socket");
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                BYTE_LEN as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                received.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED, "Smithay-style shared mmap failed");
+        let pixels =
+            unsafe { std::slice::from_raw_parts(ptr.cast::<u32>(), (BYTE_LEN / 4) as usize) };
+        assert!(pixels.iter().all(|pixel| *pixel == COLOR));
+        assert_eq!(unsafe { libc::munmap(ptr, BYTE_LEN as usize) }, 0);
+    }
+
+    #[test]
     fn shared_buffer_contains_one_immutable_solid_color() {
         let file = create_shared_buffer().unwrap();
         assert_eq!(file.metadata().unwrap().len(), BYTE_LEN as u64);
@@ -443,7 +503,10 @@ mod tests {
             .chunks_exact(4)
             .all(|pixel| pixel == COLOR.to_ne_bytes()));
         let seals = fcntl_get_seals(&file).unwrap();
-        assert!(seals.contains(SealFlags::GROW | SealFlags::SHRINK | SealFlags::WRITE));
+        assert!(
+            seals.contains(SealFlags::GROW | SealFlags::SHRINK)
+                && !seals.contains(SealFlags::WRITE)
+        );
     }
 
     #[derive(Clone, Default)]

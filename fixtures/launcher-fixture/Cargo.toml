@@ -8,4 +8,7 @@ publish = false
 [dependencies]
 wayland-client.workspace = true
 wayland-protocols.workspace = true
-rustix = { version = "=0.38.44", features = ["fs"] }
+rustix = { version = "=0.38.44", features = ["fs", "net"] }
+
+[dev-dependencies]
+libc.workspace = true
