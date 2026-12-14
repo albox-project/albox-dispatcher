@@ -1,8 +1,9 @@
 use std::{fs::File, io::Write, os::fd::AsFd, os::unix::fs::FileExt};
 
 use wayland_client::{
+    backend::WaylandError,
     protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface},
-    Connection, Dispatch, QueueHandle,
+    Connection, Dispatch, DispatchError, QueueHandle,
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
@@ -12,14 +13,48 @@ const STRIDE: u32 = WIDTH * 4;
 const BYTE_LEN: u32 = STRIDE * HEIGHT;
 const COLOR: u32 = 0xff20_4060;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    run_with_connection(Connection::connect_to_env()?, &mut std::io::stdout())
+const ERROR_LOG: &str = "/tmp/launcher-fixture.err";
+
+fn main() {
+    if let Err(failure) = run() {
+        eprintln!(
+            "launcher fixture {} failed: {}",
+            failure.phase, failure.error
+        );
+        write_error_log(ERROR_LOG, failure.code, failure.phase, &failure.error);
+        std::process::exit(failure.code);
+    }
 }
 
-fn run_with_connection(
-    connection: Connection,
-    out: &mut impl Write,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn run() -> Result<(), FixtureFailure> {
+    let connection =
+        Connection::connect_to_env().map_err(|error| FixtureFailure::new(2, "connect", error))?;
+    run_with_connection(connection, &mut std::io::stdout())
+}
+
+#[derive(Debug)]
+struct FixtureFailure {
+    code: i32,
+    phase: &'static str,
+    error: String,
+}
+impl FixtureFailure {
+    fn new(code: i32, phase: &'static str, error: impl std::fmt::Display) -> Self {
+        Self {
+            code,
+            phase,
+            error: error.to_string(),
+        }
+    }
+}
+
+fn write_error_log(path: &str, code: i32, phase: &str, error: &str) {
+    if let Ok(mut file) = File::create(path) {
+        let _ = writeln!(file, "FIXTURE_ERR code={code} phase={phase} error={error}");
+    }
+}
+
+fn run_with_connection(connection: Connection, out: &mut impl Write) -> Result<(), FixtureFailure> {
     let mut queue = connection.new_event_queue();
     let qh = queue.handle();
     connection.display().get_registry(&qh, ());
@@ -29,11 +64,28 @@ fn run_with_connection(
         ..State::default()
     };
     while state.running {
-        queue.blocking_dispatch(&mut state)?;
-        connection.flush()?;
+        queue
+            .blocking_dispatch(&mut state)
+            .map_err(|error| match error {
+                DispatchError::Backend(WaylandError::Protocol(error)) => {
+                    FixtureFailure::new(4, "dispatch_protocol", error)
+                }
+                DispatchError::Backend(WaylandError::Io(error)) => {
+                    FixtureFailure::new(5, "dispatch_io", error)
+                }
+                other => FixtureFailure::new(6, "dispatch", other),
+            })?;
+        if let Some(error) = state.initialize_error.take() {
+            return Err(FixtureFailure::new(3, "initialize", error));
+        }
+        connection
+            .flush()
+            .map_err(|error| FixtureFailure::new(7, "flush", error))?;
         if state.commit_pending {
-            writeln!(out, "FIXTURE_FIRST_BUFFER")?;
-            out.flush()?;
+            writeln!(out, "FIXTURE_FIRST_BUFFER")
+                .map_err(|error| FixtureFailure::new(8, "stdout", error))?;
+            out.flush()
+                .map_err(|error| FixtureFailure::new(8, "stdout", error))?;
             state.announced = true;
             state.commit_pending = false;
         }
@@ -53,6 +105,7 @@ struct State {
     configured: bool,
     announced: bool,
     commit_pending: bool,
+    initialize_error: Option<String>,
 }
 
 impl State {
@@ -157,7 +210,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 _ => return,
             }
             if let Err(error) = state.initialize(qh) {
-                eprintln!("launcher fixture initialization failed: {error}");
+                state.initialize_error = Some(error.to_string());
                 state.running = false;
             }
         }
@@ -278,6 +331,23 @@ mod tests {
         thread,
         time::Duration,
     };
+
+    #[test]
+    fn writes_fixture_failure_record() {
+        let path =
+            std::env::temp_dir().join(format!("launcher-fixture-err-{}", std::process::id()));
+        write_error_log(
+            path.to_str().unwrap(),
+            4,
+            "dispatch_protocol",
+            "server rejected request",
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "FIXTURE_ERR code=4 phase=dispatch_protocol error=server rejected request\n"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn shared_buffer_contains_one_immutable_solid_color() {
