@@ -465,6 +465,7 @@ pub struct DispatcherState<C, S> {
     pub slots: Vec<AppId>,
     slot_pids: HashMap<AppId, i32>,
     launcher: Option<RunningLauncher>,
+    last_launcher_id: Option<AppId>,
     restart_at: Option<Instant>,
     supervisor: LauncherSupervisor,
 }
@@ -478,6 +479,7 @@ impl<C, S> DispatcherState<C, S> {
             slots: Vec::new(),
             slot_pids: HashMap::new(),
             launcher: None,
+            last_launcher_id: None,
             restart_at: None,
             supervisor: LauncherSupervisor::default(),
         }
@@ -656,26 +658,37 @@ fn restart_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
     Ok(id)
 }
 
-fn handle_launcher_exit<C: ControlPeer, S: SpawnPeer>(
+fn handle_launcher_exit<C: ControlPeer, S: SpawnPeer, L: FnMut(&str)>(
     state: &mut DispatcherState<C, S>,
     now: Duration,
     uptime: Duration,
+    id: &str,
+    on_log: &mut L,
 ) -> LauncherFailure {
+    state.last_launcher_id = AppId::parse(id.as_bytes()).ok();
     let failure = state.supervisor.on_exit_at(now, uptime);
     match failure {
         LauncherFailure::CrashLoop => {
             state.restart_at = None;
+            on_log(&format!("DISPATCHER_LAUNCHER_CRASH_LOOP id={id}"));
             if let Some(control) = state.control.as_mut() {
                 let _ = control.show_error("launcher-crash-loop");
             }
         }
-        LauncherFailure::RestartAfter(delay) => state.restart_at = Some(Instant::now() + delay),
+        LauncherFailure::RestartAfter(delay) => {
+            state.restart_at = Some(Instant::now() + delay);
+            on_log(&format!(
+                "DISPATCHER_LAUNCHER_RESTART id={id} delay_ms={}",
+                delay.as_millis()
+            ));
+        }
     }
     failure
 }
 
-fn process_exited<C: ControlPeer, S: SpawnPeer>(
+fn process_exited<C: ControlPeer, S: SpawnPeer, L: FnMut(&str)>(
     state: &mut DispatcherState<C, S>,
+    on_log: &mut L,
 ) -> Result<(), String> {
     let events = match state.spawn.poll_exited() {
         Ok(events) => events,
@@ -684,7 +697,13 @@ fn process_exited<C: ControlPeer, S: SpawnPeer>(
             state.slots.clear();
             state.slot_pids.clear();
             if let Some(launcher) = launcher {
-                handle_launcher_exit(state, state.supervisor.now(), launcher.started.elapsed());
+                handle_launcher_exit(
+                    state,
+                    state.supervisor.now(),
+                    launcher.started.elapsed(),
+                    launcher.id.as_str(),
+                    on_log,
+                );
             }
             return Err(error);
         }
@@ -700,7 +719,21 @@ fn process_exited<C: ControlPeer, S: SpawnPeer>(
             .is_some_and(|l| l.id == event.id && l.pid == event.pid)
         {
             let launcher = state.launcher.take().expect("launcher matched");
-            handle_launcher_exit(state, state.supervisor.now(), launcher.started.elapsed());
+            let uptime = launcher.started.elapsed();
+            on_log(&format!(
+                "DISPATCHER_LAUNCHER_EXIT id={} pid={} status={} uptime_ms={}",
+                launcher.id.as_str(),
+                launcher.pid,
+                event.status,
+                uptime.as_millis()
+            ));
+            handle_launcher_exit(
+                state,
+                state.supervisor.now(),
+                uptime,
+                launcher.id.as_str(),
+                on_log,
+            );
         }
     }
     Ok(())
@@ -729,7 +762,24 @@ where
         if let Some(control) = state.control.as_mut() {
             let _ = control.show_error(&failure.reason);
         }
-        handle_launcher_exit(state, now_elapsed, Duration::ZERO);
+        let launcher_id = state
+            .launcher
+            .as_ref()
+            .map(|launcher| launcher.id.as_str().to_owned())
+            .or_else(|| {
+                state
+                    .last_launcher_id
+                    .as_ref()
+                    .map(|id| id.as_str().to_owned())
+            })
+            .unwrap_or_else(|| "unknown".to_owned());
+        handle_launcher_exit(
+            state,
+            now_elapsed,
+            Duration::ZERO,
+            &launcher_id,
+            &mut on_log,
+        );
     }
     true
 }
@@ -814,7 +864,7 @@ pub fn run_until<C, S, R, F, Stop, Log>(
                         Ok(g) => g,
                         Err(_) => return,
                     };
-                    if let Err(e) = process_exited(&mut guard) {
+                    if let Err(e) = process_exited(&mut guard, &mut on_log) {
                         on_log(&format!("dispatcher spawn event failed: {e}"));
                     }
                     let now_elapsed = guard.supervisor.now();
@@ -1493,13 +1543,63 @@ mod tests {
         };
         let mut state = DispatcherState::new(catalog(), FakeSpawn::default());
         state.control = Some(ctl);
+        let mut logs = Vec::new();
         for t in 1..=3 {
-            handle_launcher_exit(&mut state, Duration::from_secs(t), Duration::from_secs(1));
+            handle_launcher_exit(
+                &mut state,
+                Duration::from_secs(t),
+                Duration::from_secs(1),
+                "launcher",
+                &mut |line| logs.push(line.to_owned()),
+            );
         }
+        assert_eq!(
+            logs,
+            [
+                "DISPATCHER_LAUNCHER_RESTART id=launcher delay_ms=250",
+                "DISPATCHER_LAUNCHER_RESTART id=launcher delay_ms=1000",
+                "DISPATCHER_LAUNCHER_CRASH_LOOP id=launcher",
+            ]
+        );
         ctl = state.control.take().unwrap();
         assert!(ctl.calls.contains(&"error:launcher-crash-loop".to_owned()));
         println!("LAUNCHER_BACKOFF PASS");
         println!("LAUNCHER_CRASH_LOOP_ERROR PASS");
+        println!("DISPATCHER_LAUNCHER_DIAGNOSTICS PASS");
+    }
+
+    #[test]
+    fn launcher_exit_logs_status_pid_and_uptime() {
+        let id = AppId::parse(b"launcher").unwrap();
+        let mut state = DispatcherState::new(catalog(), FakeSpawn::default());
+        state.control = Some(FakeControl {
+            fail_mint: false,
+            fail_error: None,
+            calls: vec![],
+            ready: VecDeque::new(),
+            poll_count: None,
+            recorder: None,
+        });
+        state.launcher = Some(RunningLauncher {
+            id: id.clone(),
+            pid: 42,
+            started: Instant::now(),
+        });
+        state.spawn.exited.push_back(Exited {
+            id,
+            pid: 42,
+            status: 17,
+        });
+        let mut logs = Vec::new();
+
+        process_exited(&mut state, &mut |line| logs.push(line.to_owned())).unwrap();
+
+        assert!(logs.iter().any(|line| {
+            line.starts_with("DISPATCHER_LAUNCHER_EXIT id=launcher pid=42 status=17 uptime_ms=")
+        }));
+        assert!(logs
+            .iter()
+            .any(|line| line == "DISPATCHER_LAUNCHER_RESTART id=launcher delay_ms=250"));
     }
 
     #[test]
@@ -1547,7 +1647,22 @@ mod tests {
             .calls
             .iter()
             .any(|c| c == "error:launcher-crash-loop"));
-        assert_eq!(logs.len(), 3);
+        assert_eq!(logs.len(), 6);
+        assert!(logs
+            .iter()
+            .any(|line| line == "DISPATCHER_LAUNCHER_RESTART id=unknown delay_ms=250"));
+        assert!(logs
+            .iter()
+            .any(|line| line == "DISPATCHER_LAUNCHER_RESTART id=unknown delay_ms=1000"));
+        assert!(logs
+            .iter()
+            .any(|line| line == "DISPATCHER_LAUNCHER_CRASH_LOOP id=unknown"));
+        assert_eq!(
+            logs.iter()
+                .filter(|line| line.starts_with("DISPATCHER_LAUNCHER_FAILED "))
+                .count(),
+            3
+        );
 
         state.restart_at = Some(Instant::now());
         assert!(!try_scheduled_restart(
@@ -1596,7 +1711,7 @@ mod tests {
                 pid,
                 status: 0,
             });
-            process_exited(&mut state.lock().unwrap()).unwrap();
+            process_exited(&mut state.lock().unwrap(), &mut |_| {}).unwrap();
             assert!(state.lock().unwrap().slots.is_empty());
             state.launch(&id).unwrap();
         }
