@@ -55,12 +55,21 @@ fn write_error_log(path: &str, code: i32, phase: &str, error: &str) {
 }
 
 fn run_with_connection(connection: Connection, out: &mut impl Write) -> Result<(), FixtureFailure> {
+    run_with_buffer_factory(connection, out, create_shared_buffer)
+}
+
+fn run_with_buffer_factory(
+    connection: Connection,
+    out: &mut impl Write,
+    buffer_factory: fn() -> Result<File, std::io::Error>,
+) -> Result<(), FixtureFailure> {
     let mut queue = connection.new_event_queue();
     let qh = queue.handle();
     connection.display().get_registry(&qh, ());
 
     let mut state = State {
         running: true,
+        buffer_factory: Some(buffer_factory),
         ..State::default()
     };
     while state.running {
@@ -76,7 +85,7 @@ fn run_with_connection(connection: Connection, out: &mut impl Write) -> Result<(
                 other => FixtureFailure::new(6, "dispatch", other),
             })?;
         if let Some(error) = state.initialize_error.take() {
-            return Err(FixtureFailure::new(3, "initialize", error));
+            return Err(initialization_failure(error));
         }
         connection
             .flush()
@@ -93,6 +102,10 @@ fn run_with_connection(connection: Connection, out: &mut impl Write) -> Result<(
     Ok(())
 }
 
+fn initialization_failure(error: impl std::fmt::Display) -> FixtureFailure {
+    FixtureFailure::new(3, "initialize", error)
+}
+
 #[derive(Default)]
 struct State {
     running: bool,
@@ -106,6 +119,7 @@ struct State {
     announced: bool,
     commit_pending: bool,
     initialize_error: Option<String>,
+    buffer_factory: Option<fn() -> Result<File, std::io::Error>>,
 }
 
 impl State {
@@ -126,7 +140,10 @@ impl State {
         toplevel.set_fullscreen(None);
         surface.commit();
 
-        let file = create_shared_buffer()?;
+        let file = match self.buffer_factory {
+            Some(factory) => factory()?,
+            None => create_shared_buffer()?,
+        };
         let pool = shm.create_pool(file.as_fd(), BYTE_LEN as i32, qh, ());
         let buffer = pool.create_buffer(
             0,
@@ -331,6 +348,72 @@ mod tests {
         thread,
         time::Duration,
     };
+
+    fn injected_buffer_failure() -> Result<File, std::io::Error> {
+        Err(std::io::Error::other("injected memfd failure"))
+    }
+
+    fn run_failure_case(
+        factory: fn() -> Result<File, std::io::Error>,
+        send_events: impl FnOnce(&mut UnixStream),
+    ) -> FixtureFailure {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let client_thread = thread::spawn(move || {
+            run_with_buffer_factory(connection, &mut std::io::sink(), factory)
+        });
+        let (display, opcode, body) = read_message(&mut server);
+        assert_eq!((display, opcode), (1, 1)); // wl_display.get_registry
+        assert_eq!(read_u32(&body, 0), 2);
+        send_events(&mut server);
+        client_thread
+            .join()
+            .unwrap()
+            .expect_err("fixture should fail")
+    }
+
+    #[test]
+    fn initialize_failure_returns_exit_code_and_phase() {
+        let failure = run_failure_case(injected_buffer_failure, |server| {
+            send_global(server, 1, "wl_compositor");
+            send_global(server, 2, "wl_shm");
+            send_global(server, 3, "xdg_wm_base");
+        });
+        assert_eq!((failure.code, failure.phase), (3, "initialize"));
+        assert!(failure.error.contains("injected memfd failure"));
+    }
+
+    #[test]
+    fn protocol_failure_returns_exit_code_phase_and_error_record() {
+        let failure = run_failure_case(create_shared_buffer, |server| {
+            let mut body = Vec::new();
+            push_u32(&mut body, 1); // wl_display object
+            push_u32(&mut body, 1); // protocol error code
+            push_string(&mut body, "injected protocol failure");
+            send_message(server, 1, 0, &body); // wl_display.error
+        });
+        assert_eq!((failure.code, failure.phase), (4, "dispatch_protocol"));
+        let path = std::env::temp_dir().join(format!(
+            "launcher-fixture-protocol-{}.err",
+            std::process::id()
+        ));
+        write_error_log(
+            path.to_str().unwrap(),
+            failure.code,
+            failure.phase,
+            &failure.error,
+        );
+        let record = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            record.starts_with("FIXTURE_ERR code=4 phase=dispatch_protocol error="),
+            "{record}"
+        );
+        assert!(record.contains("injected protocol failure"), "{record}");
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn writes_fixture_failure_record() {
