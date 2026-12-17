@@ -66,14 +66,15 @@ fn response(request: &Message, mode: Mode, launcher_id: &str) -> Message {
     let payload = request.payload.as_object();
     if request.op != "get"
         || payload.is_none_or(|object| {
-            object.len() != 1 || object.get("key").and_then(Value::as_str) != Some("launcher_id")
+            object.len() != 1
+                || object.get("key").and_then(Value::as_str) != Some("session.launcher_id")
         })
     {
         return Message::new(
             Kind::Error,
             request.id,
             &request.op,
-            json!({"code": "bad_request", "message": "expected get for launcher_id"}),
+            json!({"code": "bad_request", "message": "expected get for session.launcher_id"}),
         );
     }
 
@@ -101,7 +102,7 @@ fn response(request: &Message, mode: Mode, launcher_id: &str) -> Message {
             Kind::Error,
             request.id,
             &request.op,
-            json!({"code": "unknown_key", "message": "launcher_id is not present"}),
+            json!({"code": "unknown_key", "message": "session.launcher_id is not present"}),
         ),
     }
 }
@@ -184,7 +185,7 @@ mod tests {
     }
 
     fn request_mode(mode: Mode) -> Message {
-        send_request(mode, "get", json!({"key": "launcher_id"}))
+        send_request(mode, "get", json!({"key": "session.launcher_id"}))
     }
 
     #[test]
@@ -205,18 +206,22 @@ mod tests {
         let unknown = request_mode(Mode::Unknown);
         assert_eq!(unknown.kind, Kind::Error);
         assert_eq!(unknown.payload["code"], "unknown_key");
-        assert_eq!(unknown.payload["message"], "launcher_id is not present");
+        assert_eq!(
+            unknown.payload["message"],
+            "session.launcher_id is not present"
+        );
 
         println!("FAKE_REGISTRY_MODES PASS");
+        println!("DISPATCHER_REGISTRY_KEY PASS");
     }
 
     #[test]
     fn invalid_requests_are_refused_over_albox_ipc() {
         let invalid_requests = [
-            ("set", json!({"key": "launcher_id"})),
+            ("set", json!({"key": "session.launcher_id"})),
             ("get", json!(null)),
             ("get", json!({"key": "other"})),
-            ("get", json!({"key": "launcher_id", "extra": 1})),
+            ("get", json!({"key": "session.launcher_id", "extra": 1})),
         ];
 
         for (op, payload) in invalid_requests {
@@ -224,7 +229,7 @@ mod tests {
             assert_eq!(reply.kind, Kind::Error, "operation {op}");
             assert_eq!(reply.payload["code"], "bad_request", "operation {op}");
             assert_eq!(
-                reply.payload["message"], "expected get for launcher_id",
+                reply.payload["message"], "expected get for session.launcher_id",
                 "operation {op}"
             );
         }

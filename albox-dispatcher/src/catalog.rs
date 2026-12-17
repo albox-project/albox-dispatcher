@@ -1,5 +1,5 @@
 //! Catalog of trusted app manifests under `/usr/apps`.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use spawn_core::{check_path_under, AppId, FileKind, PathError, PathStat, RealStat, APPS_ROOT};
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,7 +13,18 @@ pub struct AppManifest {
     pub icon: String,
     pub command: PathBuf,
     #[serde(default)]
-    pub preferences: BTreeMap<String, toml::Value>,
+    pub preferences: PreferenceAcl,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PreferenceAcl {
+    #[serde(default)]
+    pub read: Vec<String>,
+    #[serde(default)]
+    pub write: Vec<String>,
+    #[serde(default)]
+    pub subscribe: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -156,7 +167,40 @@ fn validate_manifest(
     }
     check_path_under(&manifest.command, root, stat)
         .map_err(|e| format!("unsafe command: {e:?}"))?;
+    for key in manifest
+        .preferences
+        .read
+        .iter()
+        .chain(&manifest.preferences.write)
+        .chain(&manifest.preferences.subscribe)
+    {
+        if !valid_preference_key(key) {
+            return Err(format!("invalid preference key {key:?}"));
+        }
+    }
     Ok(())
+}
+
+fn valid_preference_key(key: &str) -> bool {
+    if key.len() > 64 {
+        return false;
+    }
+    let Some((owner, name)) = key.split_once('.') else {
+        return false;
+    };
+    if name.contains('.') {
+        return false;
+    }
+    fn segment(value: &str) -> bool {
+        let bytes = value.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= 32
+            && bytes[0].is_ascii_lowercase()
+            && bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+    }
+    segment(owner) && segment(name)
 }
 
 #[cfg(test)]
@@ -243,6 +287,28 @@ mod tests {
         fn scan(&self, stat: &TestStat) -> Catalog {
             Catalog::scan_with_stat(&self.root, stat).unwrap()
         }
+    }
+
+    #[test]
+    fn typed_preference_acl_accepts_string_keys_and_rejects_invalid_keys() {
+        let fixture = Fixture::new();
+        let stat = TestStat::new(&fixture.root);
+        fs::write(&fixture.manifest, format!("id='demo'\nname='Demo'\nicon='demo.png'\ncommand='{}'\n[preferences]\nread=['session.launcher_id']\nwrite=['app.volume']\nsubscribe=['app.volume']\n", fixture.command.display())).unwrap();
+        assert!(fixture.scan(&stat).find("demo").is_some());
+        for invalid_key in [
+            "Invalid.key",
+            "owner.name.extra",
+            "owner.",
+            "owner.abcdefghijklmnopqrstuvwxyz1234567",
+        ] {
+            fs::write(&fixture.manifest, format!("id='demo'\nname='Demo'\nicon='demo.png'\ncommand='{}'\n[preferences]\nread=['{}']\n", fixture.command.display(), invalid_key)).unwrap();
+            assert!(
+                fixture.scan(&stat).find("demo").is_none(),
+                "accepted key {invalid_key}"
+            );
+        }
+        println!("DISPATCHER_PREFERENCE_ACL PASS");
+        fs::remove_dir_all(fixture.root).unwrap();
     }
 
     #[test]

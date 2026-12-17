@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use spawn_core::AppId;
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -145,7 +146,7 @@ impl RegistryPeer for IpcRegistry {
     fn launcher_id(&mut self) -> Result<String, String> {
         let mut client = Client::connect(&self.path, IO_TIMEOUT).map_err(|e| e.to_string())?;
         let reply = client
-            .request("get", json!({"key":"launcher_id"}))
+            .request("get", json!({"key":"session.launcher_id"}))
             .map_err(|e| e.to_string())?;
         if reply.message.kind != Kind::Reply {
             return Err(error_code(&reply.message));
@@ -464,12 +465,39 @@ pub struct DispatcherState<C, S> {
     pub spawn: S,
     pub slots: Vec<AppId>,
     slot_pids: HashMap<AppId, i32>,
+    pid_identities: HashMap<i32, PidIdentity>,
     launcher: Option<RunningLauncher>,
     last_launcher_id: Option<AppId>,
     restart_at: Option<Instant>,
     supervisor: LauncherSupervisor,
 }
+#[derive(Debug, Clone)]
+struct PidIdentity {
+    app_id: AppId,
+    start_time: u64,
+}
 pub type SharedState<C, S> = Arc<Mutex<DispatcherState<C, S>>>;
+
+fn read_proc_starttime(pid: i32) -> Option<u64> {
+    if pid <= 0 {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    stat[close + 1..].split_whitespace().nth(19)?.parse().ok()
+}
+
+fn record_pid<C, S>(state: &mut DispatcherState<C, S>, id: &AppId, pid: i32) {
+    if let Some(start_time) = read_proc_starttime(pid) {
+        state.pid_identities.insert(
+            pid,
+            PidIdentity {
+                app_id: id.clone(),
+                start_time,
+            },
+        );
+    }
+}
 impl<C, S> DispatcherState<C, S> {
     pub fn new(catalog: Catalog, spawn: S) -> Self {
         Self {
@@ -478,6 +506,7 @@ impl<C, S> DispatcherState<C, S> {
             spawn,
             slots: Vec::new(),
             slot_pids: HashMap::new(),
+            pid_identities: HashMap::new(),
             launcher: None,
             last_launcher_id: None,
             restart_at: None,
@@ -496,12 +525,15 @@ impl<C: ControlPeer, S: SpawnPeer> AppControl for SharedState<C, S> {
         let pid = state.spawn.spawn(id, &fd)?;
         state.slots.push(id.clone());
         state.slot_pids.insert(id.clone(), pid);
+        record_pid(&mut state, id, pid);
         Ok(json!({"id":id.as_str()}))
     }
     fn stop(&mut self, id: &AppId) -> Result<Value, String> {
         let mut state = self.lock().map_err(|_| "dispatcher state poisoned")?;
         state.slots.retain(|slot| slot != id);
-        state.slot_pids.remove(id);
+        if let Some(pid) = state.slot_pids.remove(id) {
+            state.pid_identities.remove(&pid);
+        }
         Ok(json!({"id":id.as_str()}))
     }
     fn activate(&mut self, id: &AppId) -> Result<Value, String> {
@@ -511,6 +543,25 @@ impl<C: ControlPeer, S: SpawnPeer> AppControl for SharedState<C, S> {
         } else {
             Err("app is not running".into())
         }
+    }
+    fn identify_pid(&mut self, pid: i32) -> Result<Value, String> {
+        let mut state = self.lock().map_err(|_| "dispatcher state poisoned")?;
+        let identity = state
+            .pid_identities
+            .get(&pid)
+            .cloned()
+            .ok_or("unknown_pid")?;
+        if read_proc_starttime(pid) != Some(identity.start_time) {
+            state.pid_identities.remove(&pid);
+            return Err("unknown_pid".into());
+        }
+        let manifest = state
+            .catalog
+            .find(identity.app_id.as_str())
+            .ok_or("unknown_pid")?;
+        Ok(
+            json!({"app_id": identity.app_id.as_str(), "start_time": identity.start_time, "preferences": manifest.preferences}),
+        )
     }
 }
 
@@ -559,6 +610,7 @@ fn start_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
         .map_err(|_| LauncherFailureInfo::new("spawn_events_failed"))?;
     state.slots.clear();
     state.slot_pids.clear();
+    state.pid_identities.clear();
     state.launcher = None;
     state.restart_at = None;
     let id_text = registry_id(registry, registry_budget).map_err(LauncherFailureInfo::new)?;
@@ -593,6 +645,7 @@ fn start_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
         .map_err(|_| LauncherFailureInfo::new("clear_error_failed"))?;
     state.slots.push(id.clone());
     state.slot_pids.insert(id.clone(), pid);
+    record_pid(state, &id, pid);
     state.launcher = Some(RunningLauncher {
         id: id.clone(),
         pid,
@@ -650,6 +703,7 @@ fn restart_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
         .map_err(|_| LauncherFailureInfo::new("clear_error_failed"))?;
     state.slots.push(id.clone());
     state.slot_pids.insert(id.clone(), pid);
+    record_pid(state, &id, pid);
     state.launcher = Some(RunningLauncher {
         id: id.clone(),
         pid,
@@ -696,6 +750,7 @@ fn process_exited<C: ControlPeer, S: SpawnPeer, L: FnMut(&str)>(
             let launcher = state.launcher.take();
             state.slots.clear();
             state.slot_pids.clear();
+            state.pid_identities.clear();
             if let Some(launcher) = launcher {
                 handle_launcher_exit(
                     state,
@@ -709,6 +764,13 @@ fn process_exited<C: ControlPeer, S: SpawnPeer, L: FnMut(&str)>(
         }
     };
     for event in events {
+        if state
+            .pid_identities
+            .get(&event.pid)
+            .is_some_and(|identity| identity.app_id == event.id)
+        {
+            state.pid_identities.remove(&event.pid);
+        }
         if state.slot_pids.get(&event.id) == Some(&event.pid) {
             state.slot_pids.remove(&event.id);
             state.slots.retain(|slot| slot != &event.id);
@@ -906,6 +968,7 @@ pub fn run_until<C, S, R, F, Stop, Log>(
         let _ = guard.spawn.stop_all();
         guard.slots.clear();
         guard.slot_pids.clear();
+        guard.pid_identities.clear();
         guard.launcher = None;
         guard.restart_at = None;
         guard.control = None;
@@ -941,8 +1004,24 @@ pub fn run<C, S, R, F, Stop>(
 /// Bind and serve dispatcher requests until the caller terminates this thread.
 pub fn serve_dispatcher<C, S>(path: &Path, state: SharedState<C, S>) -> Result<(), String>
 where
-    C: ControlPeer,
-    S: SpawnPeer,
+    C: ControlPeer + Send + 'static,
+    S: SpawnPeer + Send + 'static,
+{
+    serve_dispatcher_with_policy(path, state, identify_uid_allowed)
+}
+
+fn identify_uid_allowed(uid: u32) -> bool {
+    uid == 0 || uid == 1501
+}
+
+fn serve_dispatcher_with_policy<C, S>(
+    path: &Path,
+    state: SharedState<C, S>,
+    allow_identify_uid: fn(u32) -> bool,
+) -> Result<(), String>
+where
+    C: ControlPeer + Send + 'static,
+    S: SpawnPeer + Send + 'static,
 {
     if let Err(e) = std::fs::remove_file(path) {
         if e.kind() != std::io::ErrorKind::NotFound {
@@ -950,21 +1029,28 @@ where
         }
     }
     let server = Server::bind(path, SERVER_TIMEOUT).map_err(|e| e.to_string())?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
     loop {
-        let connection = match server.accept(Duration::from_millis(100)) {
-            Ok(c) => c,
+        match server.accept(Duration::from_millis(100)) {
+            Ok(connection) => {
+                let state = state.clone();
+                std::thread::spawn(move || loop {
+                    if !serve_one(&connection, &state, allow_identify_uid) {
+                        break;
+                    }
+                });
+            }
             Err(IpcError::Timeout) => continue,
             Err(e) => return Err(e.to_string()),
-        };
-        loop {
-            let result = serve_one(&connection, &state);
-            if !result {
-                break;
-            }
         }
     }
 }
-fn serve_one<C, S>(connection: &Connection, state: &SharedState<C, S>) -> bool
+fn serve_one<C, S>(
+    connection: &Connection,
+    state: &SharedState<C, S>,
+    allow_identify_uid: fn(u32) -> bool,
+) -> bool
 where
     C: ControlPeer,
     S: SpawnPeer,
@@ -973,6 +1059,15 @@ where
         Ok(r) => r,
         Err(_) => return false,
     };
+    if received.message.op == "identify_pid" && !allow_identify_uid(connection.peer().uid) {
+        let _ = connection.reply_error(
+            received.message.id,
+            &received.message.op,
+            "refused",
+            "permission_denied",
+        );
+        return true;
+    }
     let mut app_control = state.clone();
     let catalog = match state.lock() {
         Ok(g) => g.catalog.clone(),
@@ -1122,6 +1217,7 @@ mod tests {
         fail: bool,
         delay: Duration,
         exited: VecDeque<Exited>,
+        pid_override: Option<i32>,
     }
     impl SpawnPeer for FakeSpawn {
         fn stop_all(&mut self) -> Result<(), String> {
@@ -1138,7 +1234,7 @@ mod tests {
                 return Err("spawn_failed".into());
             }
             self.live += 1;
-            Ok(self.live as i32)
+            Ok(self.pid_override.unwrap_or(self.live as i32))
         }
         fn poll_exited(&mut self) -> Result<Vec<Exited>, String> {
             Ok(self.exited.drain(..).collect())
@@ -1184,6 +1280,16 @@ mod tests {
         for (registry_result, mint, expected) in [
             (Err("registry_locked".into()), false, "registry_locked"),
             (Err("registry_corrupt".into()), false, "registry_corrupt"),
+            (
+                Err("registry_bad_declaration".into()),
+                false,
+                "registry_bad_declaration",
+            ),
+            (
+                Err("registry_type_mismatch".into()),
+                false,
+                "registry_type_mismatch",
+            ),
             (Ok("not-in-catalog".into()), false, "unknown_launcher_id"),
             (Ok("launcher".into()), true, "mint_client_failed"),
         ] {
@@ -1207,6 +1313,12 @@ mod tests {
                 }
                 "registry_corrupt" => {
                     Box::new(PersistentError("registry_corrupt")) as Box<dyn RegistryPeer>
+                }
+                "registry_bad_declaration" => {
+                    Box::new(PersistentError("registry_bad_declaration")) as Box<dyn RegistryPeer>
+                }
+                "registry_type_mismatch" => {
+                    Box::new(PersistentError("registry_type_mismatch")) as Box<dyn RegistryPeer>
                 }
                 _ => Box::new(registry(registry_result)) as Box<dyn RegistryPeer>,
             };
@@ -1491,6 +1603,147 @@ mod tests {
         // Thread has an intentionally long-lived service loop; detach it after exercising its socket.
         drop(thread);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn identify_pid_rejects_unauthorized_peer_uid() {
+        let (server, client) = UnixStream::pair().unwrap();
+        let connection = Connection::new(server, Duration::from_secs(1)).unwrap();
+        let peer_uid = connection.peer().uid;
+        assert!(identify_uid_allowed(0));
+        assert!(identify_uid_allowed(1501));
+        assert!(!identify_uid_allowed(1500));
+        assert!(!identify_uid_allowed(peer_uid));
+        let client_thread = std::thread::spawn(move || {
+            let mut client = albox_ipc::Client::from_stream(client, Duration::from_secs(1));
+            client
+                .request("identify_pid", json!({"pid": std::process::id()}))
+                .unwrap()
+                .message
+        });
+        let state: SharedState<FakeControl, FakeSpawn> = Arc::new(Mutex::new(
+            DispatcherState::new(catalog(), FakeSpawn::default()),
+        ));
+        assert!(serve_one(&connection, &state, allow_identify_test_uid));
+        let reply = client_thread.join().unwrap();
+        assert_eq!(reply.kind, Kind::Error);
+        assert_eq!(reply.payload["message"], "permission_denied");
+        println!("DISPATCHER_IDENTIFY_PID_DENIED PASS");
+    }
+
+    fn allow_identify_test_uid(uid: u32) -> bool {
+        identify_uid_allowed(uid)
+    }
+
+    #[test]
+    fn identify_pid_returns_tracked_process_identity_and_cleans_stale_entries() {
+        let state: SharedState<FakeControl, FakeSpawn> = Arc::new(Mutex::new(
+            DispatcherState::new(catalog(), FakeSpawn::default()),
+        ));
+        let pid = std::process::id() as i32;
+        let start_time = read_proc_starttime(pid).expect("current process stat");
+        state.lock().unwrap().pid_identities.insert(
+            pid,
+            PidIdentity {
+                app_id: AppId::parse(b"launcher").unwrap(),
+                start_time,
+            },
+        );
+        let mut control = state.clone();
+        let got = control.identify_pid(pid).unwrap();
+        assert_eq!(got["app_id"], "launcher");
+        assert_eq!(got["start_time"], start_time);
+        assert!(got["preferences"]["read"].is_array());
+        state
+            .lock()
+            .unwrap()
+            .pid_identities
+            .get_mut(&pid)
+            .unwrap()
+            .start_time += 1;
+        assert_eq!(control.identify_pid(pid), Err("unknown_pid".into()));
+        assert!(!state.lock().unwrap().pid_identities.contains_key(&pid));
+        println!("DISPATCHER_IDENTIFY_PID PASS");
+    }
+
+    #[test]
+    fn launched_pid_is_identified_and_removed_by_stop_and_exit() {
+        let pid = std::process::id() as i32;
+        let mut spawn = FakeSpawn::default();
+        spawn.pid_override = Some(pid);
+        let state: SharedState<FakeControl, FakeSpawn> =
+            Arc::new(Mutex::new(DispatcherState::new(catalog(), spawn)));
+        state.lock().unwrap().control = Some(FakeControl {
+            fail_mint: false,
+            fail_error: None,
+            calls: vec![],
+            ready: VecDeque::new(),
+            poll_count: None,
+            recorder: None,
+        });
+        let mut control = state.clone();
+        let id = AppId::parse(b"launcher").unwrap();
+        control.launch(&id).unwrap();
+        let start_time = read_proc_starttime(pid).unwrap();
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .pid_identities
+                .get(&pid)
+                .map(|i| i.start_time),
+            Some(start_time)
+        );
+        assert_eq!(control.identify_pid(pid).unwrap()["app_id"], "launcher");
+        control.stop(&id).unwrap();
+        assert!(!state.lock().unwrap().pid_identities.contains_key(&pid));
+
+        control.launch(&id).unwrap();
+        assert_eq!(control.identify_pid(pid).unwrap()["app_id"], "launcher");
+        state.lock().unwrap().spawn.exited.push_back(Exited {
+            id: id.clone(),
+            pid,
+            status: 0,
+        });
+        process_exited(&mut state.lock().unwrap(), &mut |_| {}).unwrap();
+        assert!(!state.lock().unwrap().pid_identities.contains_key(&pid));
+        println!("DISPATCHER_PID_LIFECYCLE PASS");
+    }
+
+    #[test]
+    fn listener_handles_clients_concurrently_and_sets_socket_mode() {
+        use albox_ipc::Client;
+        use std::os::unix::fs::PermissionsExt;
+        let path =
+            std::env::temp_dir().join(format!("dispatcher-concurrent-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let state: SharedState<FakeControl, FakeSpawn> = Arc::new(Mutex::new(
+            DispatcherState::new(catalog(), FakeSpawn::default()),
+        ));
+        let th_path = path.clone();
+        let thread = std::thread::spawn(move || serve_dispatcher(&th_path, state));
+        let mut first = None;
+        for _ in 0..100 {
+            if let Ok(c) = Client::connect(&path, Duration::from_millis(30)) {
+                first = Some(c);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let first = first.expect("listener started");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let mut second = Client::connect(&path, Duration::from_millis(250)).unwrap();
+        // An idle accepted client must not prevent the second client's request.
+        let reply = second.request("list", json!({})).unwrap();
+        assert_eq!(reply.message.kind, Kind::Reply);
+        drop(first);
+        drop(second);
+        drop(thread);
+        let _ = std::fs::remove_file(path);
+        println!("DISPATCHER_CONCURRENT_IPC PASS");
     }
 
     #[test]
@@ -1812,7 +2065,7 @@ mod tests {
             let connection = Connection::new(stream, Duration::from_secs(2)).unwrap();
             let request = connection.receive().unwrap();
             assert_eq!(request.message.op, "get");
-            assert_eq!(request.message.payload["key"], "launcher_id");
+            assert_eq!(request.message.payload["key"], "session.launcher_id");
             connection
                 .reply(
                     request.message.id,

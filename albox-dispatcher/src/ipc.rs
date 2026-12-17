@@ -10,6 +10,7 @@ pub enum Request {
     Launch(AppId),
     Stop(AppId),
     Activate(AppId),
+    IdentifyPid(i32),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
@@ -39,6 +40,19 @@ pub fn parse_request(message: &Message) -> Result<Request, Refusal> {
                 _ => Err(Refusal::UnknownOp),
             }
         }
+        "identify_pid" => {
+            if object.len() != 1 {
+                return Err(Refusal::BadRequest);
+            }
+            let pid = object
+                .get("pid")
+                .and_then(Value::as_i64)
+                .ok_or(Refusal::BadRequest)?;
+            if pid <= 0 || pid > i32::MAX as i64 {
+                return Err(Refusal::BadRequest);
+            }
+            Ok(Request::IdentifyPid(pid as i32))
+        }
         "list" => Err(Refusal::BadRequest),
         _ => Err(Refusal::UnknownOp),
     }
@@ -49,6 +63,7 @@ pub trait AppControl {
     fn launch(&mut self, id: &AppId) -> Result<Value, String>;
     fn stop(&mut self, id: &AppId) -> Result<Value, String>;
     fn activate(&mut self, id: &AppId) -> Result<Value, String>;
+    fn identify_pid(&mut self, pid: i32) -> Result<Value, String>;
 }
 
 /// Apply one validated request. Listing always reflects the current catalog snapshot.
@@ -73,6 +88,7 @@ pub fn handle(
             known(catalog, &id)?;
             control.activate(&id)
         }
+        Request::IdentifyPid(pid) => control.identify_pid(pid),
     }
 }
 fn known(catalog: &Catalog, id: &AppId) -> Result<(), String> {
@@ -104,5 +120,20 @@ mod tests {
             assert_eq!(parse_request(&msg(op, payload)), Err(Refusal::BadRequest));
         }
         assert_eq!(parse_request(&msg("list", json!({}))), Ok(Request::List));
+        assert_eq!(
+            parse_request(&msg("identify_pid", json!({"pid":123}))),
+            Ok(Request::IdentifyPid(123))
+        );
+        for payload in [
+            json!({"pid":0}),
+            json!({"pid":-1}),
+            json!({"pid":"123"}),
+            json!({"pid":123,"extra":true}),
+        ] {
+            assert_eq!(
+                parse_request(&msg("identify_pid", payload)),
+                Err(Refusal::BadRequest)
+            );
+        }
     }
 }
