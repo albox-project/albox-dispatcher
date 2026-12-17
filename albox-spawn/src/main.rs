@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const DEFAULT_SOCKET: &str = "/run/albox-spawn/spawn.sock";
-const DEFAULT_TABLE: &str = "/etc/albox/spawn.table";
+const DEFAULT_TABLE: &str = "/etc/albox-dispatch/spawn.table";
 /// Account whose uid may talk to the helper.
 const CLIENT_USER: &str = "albox-sys";
 
@@ -51,12 +51,20 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I, S>(args: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let mut a = Args {
         socket: DEFAULT_SOCKET.into(),
         table: DEFAULT_TABLE.into(),
         client_uid: None,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = args.into_iter().map(Into::into);
     while let Some(k) = it.next() {
         let v = it.next().ok_or(format!("{k} needs a value"))?;
         match k.as_str() {
@@ -177,6 +185,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn default_table_path_when_omitted() {
+        assert_eq!(DEFAULT_TABLE, "/etc/albox-dispatch/spawn.table");
+        assert_eq!(
+            parse_args_from(std::iter::empty::<String>()).unwrap().table,
+            PathBuf::from("/etc/albox-dispatch/spawn.table")
+        );
+        assert_eq!(
+            parse_args_from(["--table", "/custom/spawn.table"])
+                .unwrap()
+                .table,
+            PathBuf::from("/custom/spawn.table")
+        );
     }
 
     #[test]

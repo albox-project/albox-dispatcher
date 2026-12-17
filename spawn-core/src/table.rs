@@ -34,7 +34,7 @@ pub struct Entry {
     pub args: Vec<String>,
 }
 
-/// Parsed `/etc/albox/spawn.table`.
+/// Parsed `/etc/albox-dispatch/spawn.table`.
 ///
 /// Entries name executable binaries only, not scripts: execveat uses an
 /// `O_CLOEXEC` file descriptor, so a script's interpreter handoff fails with ENOENT.
