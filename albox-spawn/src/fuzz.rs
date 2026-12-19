@@ -308,6 +308,14 @@ fn request_case(wire: &[u8], nfds: usize) -> bool {
                         assert!(id.as_str().bytes().any(|b| b != b'.'));
                         true
                     }
+                    Ok(Request::Stop(id)) => {
+                        assert!(!has_fd, "stop accepted with an fd");
+                        assert_eq!(r.message.op, "stop");
+                        let p = r.message.payload.as_object().expect("payload is an object");
+                        assert_eq!(p.len(), 1);
+                        assert_eq!(p["id"].as_str(), Some(id.as_str()));
+                        true
+                    }
                     Ok(Request::StopAll) => {
                         assert!(!has_fd, "stop_all accepted with an fd");
                         assert_eq!(r.message.op, "stop_all");

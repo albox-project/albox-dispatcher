@@ -21,13 +21,14 @@ pub const IO_TIMEOUT: Duration = Duration::from_secs(2);
 pub enum Request {
     Spawn(AppId),
     StopAll,
+    Stop(AppId),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
     UnknownOp,
     BadRequest,
-    /// `spawn` needs exactly one fd; `stop_all` none.
+    /// `spawn` needs exactly one fd; `stop` and `stop_all` need none.
     FdCount,
 }
 
@@ -41,9 +42,9 @@ impl Refusal {
     }
 }
 
-/// `spawn{id}` + one fd, or `stop_all{}` + no fd. Nothing else is accepted:
-/// the payload holds the id and no other key, so no command, argument or
-/// environment can travel in a request.
+/// `spawn{id}` + one fd, `stop{id}` + no fd, or `stop_all{}` + no fd.
+/// Each id payload holds exactly one validated app id and no other key: no
+/// command, pid, argument or environment can travel in a request.
 pub fn parse_request(msg: &Message, has_fd: bool) -> Result<Request, Refusal> {
     let obj = msg.payload.as_object().ok_or(Refusal::BadRequest);
     match msg.op.as_str() {
@@ -61,6 +62,21 @@ pub fn parse_request(msg: &Message, has_fd: bool) -> Result<Request, Refusal> {
                 return Err(Refusal::FdCount);
             }
             Ok(Request::Spawn(id))
+        }
+        "stop" => {
+            let obj = obj?;
+            if obj.len() != 1 {
+                return Err(Refusal::BadRequest);
+            }
+            let id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or(Refusal::BadRequest)?;
+            let id = AppId::parse(id.as_bytes()).map_err(|_| Refusal::BadRequest)?;
+            if has_fd {
+                return Err(Refusal::FdCount);
+            }
+            Ok(Request::Stop(id))
         }
         "stop_all" => {
             if !obj?.is_empty() {
@@ -164,6 +180,18 @@ impl<O: Os, L: Launcher> Daemon<O, L> {
         } else {
             match parse_request(&message, fd.is_some()) {
                 Err(r) => c.reply_error(message.id, &op, r.code(), "request refused"),
+                Ok(Request::Stop(id)) => {
+                    match self
+                        .procs
+                        .terminate_id(&mut self.os, id.as_str(), &mut |e| send_exited(c, &e))
+                    {
+                        Err(_) => c.reply_error(message.id, &op, "unknown_id", "app not tracked"),
+                        Ok(Err(_)) => {
+                            c.reply_error(message.id, &op, "stuck", "a group did not die")
+                        }
+                        Ok(Ok(())) => c.reply(message.id, &op, json!({}), None),
+                    }
+                }
                 Ok(Request::StopAll) => match self.stop_all(c) {
                     Ok(()) => c.reply(message.id, &op, json!({}), None),
                     Err(()) => c.reply_error(message.id, &op, "stuck", "a group did not die"),
@@ -286,6 +314,10 @@ mod tests {
             Ok(Request::Spawn(id("a")))
         );
         assert_eq!(
+            parse_request(&req("stop", json!({"id":"a"})), false),
+            Ok(Request::Stop(id("a")))
+        );
+        assert_eq!(
             parse_request(&req("stop_all", json!({})), false),
             Ok(Request::StopAll)
         );
@@ -299,6 +331,11 @@ mod tests {
             ("spawn", json!({}), true),
             ("spawn", json!("a"), true),
             ("spawn", json!({"id":"a"}), false),
+            ("stop", json!({"id":"a","pid":77}), false),
+            ("stop", json!({"id":"a","cmd":"x"}), false),
+            ("stop", json!({"id":"/bin/sh"}), false),
+            ("stop", json!({"id":"a"}), true),
+            ("stop", json!({}), false),
             ("stop_all", json!({"id":"a"}), false),
             ("stop_all", json!({}), true),
             ("run", json!({}), false),
@@ -416,6 +453,98 @@ mod tests {
             killed,
             [(100, libc::SIGKILL), (101, libc::SIGKILL)],
             "KILL_ON_DISCONNECT (injected table, not a real-uid proof)"
+        );
+    }
+
+    #[test]
+    fn stop_socket_validates_and_sends_exit_before_reply() {
+        let t = Duration::from_secs(9);
+        let mut os = FakeOs::default();
+        os.app(100, libc::SIGKILL);
+        os.app(101, libc::SIGKILL);
+        let d = Daemon::new(os, FakeLauncher(VecDeque::from([100, 101])), me());
+        let (path, stop, h) = serve(d);
+        let mut c = Client::connect(&path, t).unwrap();
+        for id in ["a", "b"] {
+            assert_eq!(
+                spawn_req(&mut c, json!({"id":id})).message.kind,
+                Kind::Reply
+            );
+        }
+        for payload in [
+            json!({"id":"a","pid":100}),
+            json!({"id":"/bin/sh"}),
+            json!({}),
+        ] {
+            assert_eq!(
+                c.request("stop", payload).unwrap().message.kind,
+                Kind::Error
+            );
+        }
+        let (fd, _peer) = UnixStream::pair().unwrap();
+        assert_eq!(
+            c.request_with_fd("stop", json!({"id":"a"}), Some(fd.as_fd()))
+                .unwrap()
+                .message
+                .payload["code"],
+            "bad_fd"
+        );
+        assert_eq!(
+            c.request("stop", json!({"id":"missing"}))
+                .unwrap()
+                .message
+                .payload["code"],
+            "unknown_id"
+        );
+        // The simple Client rejects an event before the reply; IpcSpawn's
+        // frame-level test below checks buffering on this protocol.
+        assert!(c.request("stop", json!({"id":"a"})).is_err());
+        drop(c);
+        stop.store(true, Ordering::SeqCst);
+        let d = h.join().unwrap();
+        assert!(d.procs.is_empty());
+        assert_eq!(
+            d.os.sent.iter().map(|s| (s.1, s.2)).collect::<Vec<_>>(),
+            [
+                (100, libc::SIGTERM),
+                (100, libc::SIGKILL),
+                (101, libc::SIGKILL)
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_socket_exit_precedes_reply_and_preserves_other_slot() {
+        use albox_ipc::{recv_message, send_message, Deadline, MAX_REPLY_LEN, MAX_REQUEST_LEN};
+        let mut os = FakeOs::default();
+        os.app(100, libc::SIGTERM);
+        os.app(101, libc::SIGKILL);
+        let mut d = Daemon::new(os, FakeLauncher(VecDeque::new()), me());
+        d.procs.add("a", 100);
+        d.procs.add("launcher", 101);
+        let (path, stop, h) = serve(d);
+        let stream = UnixStream::connect(&path).unwrap();
+        let t = Duration::from_secs(9);
+        send_message(
+            &stream,
+            req("stop", json!({"id":"a"})),
+            MAX_REQUEST_LEN,
+            None,
+            Deadline::after(t),
+        )
+        .unwrap();
+        let event = recv_message(&stream, MAX_REPLY_LEN, Deadline::after(t)).unwrap();
+        assert_eq!(event.message.kind, Kind::Event);
+        assert_eq!(event.message.payload["id"], "a");
+        let reply = recv_message(&stream, MAX_REPLY_LEN, Deadline::after(t)).unwrap();
+        assert_eq!(reply.message.kind, Kind::Reply);
+        assert_eq!(reply.message.op, "stop");
+        drop(stream);
+        stop.store(true, Ordering::SeqCst);
+        let d = h.join().unwrap();
+        assert_eq!(
+            d.os.sent.iter().map(|s| (s.1, s.2)).collect::<Vec<_>>(),
+            [(100, libc::SIGTERM), (101, libc::SIGKILL)]
         );
     }
 

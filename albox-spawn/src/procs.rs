@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-/// Grace between SIGTERM and SIGKILL for `stop_all`.
+/// Grace between SIGTERM and SIGKILL for stop requests.
 pub const STOP_GRACE: Duration = Duration::from_secs(2);
 /// After SIGKILL, how long a group may stay unreaped before we report failure.
 pub const KILL_WAIT: Duration = Duration::from_secs(5);
@@ -43,6 +43,9 @@ pub struct Procs {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Stuck;
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnknownId;
+
 impl Procs {
     pub fn new(max: usize) -> Self {
         Procs {
@@ -69,47 +72,84 @@ impl Procs {
 
     /// Reap every slot that has exited; the slot is freed with the reap.
     pub fn reap(&mut self, os: &mut dyn Os) -> Vec<Exited> {
-        let mut out = Vec::new();
-        self.slots.retain(|s| match os.try_reap(s.pid) {
-            Some(status) => {
-                out.push(Exited {
-                    id: s.id.clone(),
-                    pid: s.pid,
-                    status,
-                });
-                false
-            }
-            None => true,
-        });
-        out
+        self.reap_matching(os, None)
     }
 
-    /// SIGTERM every group, SIGKILL the survivors after `grace` (zero: straight
-    /// to SIGKILL), return once every slot is reaped. `sink` gets each exit.
-    /// `Err(Stuck)` when a group is still unreaped `KILL_WAIT` after SIGKILL.
+    /// Stop all slots, including those that have not responded to TERM.
     pub fn terminate(
         &mut self,
         os: &mut dyn Os,
         grace: Duration,
         sink: &mut dyn FnMut(Exited),
     ) -> Result<(), Stuck> {
+        self.terminate_matching(os, None, grace, sink)
+    }
+
+    /// Stop only tracked slots with this exact id. Reap matching leaders before
+    /// signalling so an already-exited leader's group cannot be reused.
+    pub fn terminate_id(
+        &mut self,
+        os: &mut dyn Os,
+        id: &str,
+        sink: &mut dyn FnMut(Exited),
+    ) -> Result<Result<(), Stuck>, UnknownId> {
+        if !self.slots.iter().any(|s| s.id == id) {
+            return Err(UnknownId);
+        }
+        self.reap_matching(os, Some(id))
+            .into_iter()
+            .for_each(&mut *sink);
+        if !self.slots.iter().any(|s| s.id == id) {
+            return Ok(Ok(()));
+        }
+        Ok(self.terminate_matching(os, Some(id), STOP_GRACE, sink))
+    }
+
+    fn reap_matching(&mut self, os: &mut dyn Os, id: Option<&str>) -> Vec<Exited> {
+        let mut out = Vec::new();
+        self.slots.retain(|s| {
+            if id.is_some_and(|id| id != s.id) {
+                return true;
+            }
+            match os.try_reap(s.pid) {
+                Some(status) => {
+                    out.push(Exited {
+                        id: s.id.clone(),
+                        pid: s.pid,
+                        status,
+                    });
+                    false
+                }
+                None => true,
+            }
+        });
+        out
+    }
+
+    fn terminate_matching(
+        &mut self,
+        os: &mut dyn Os,
+        id: Option<&str>,
+        grace: Duration,
+        sink: &mut dyn FnMut(Exited),
+    ) -> Result<(), Stuck> {
         let start = os.now();
         let mut killed_at = None;
         if grace.is_zero() {
-            self.signal_all(os, libc::SIGKILL);
+            self.signal_matching(os, id, libc::SIGKILL);
             killed_at = Some(start);
         } else {
-            self.signal_all(os, libc::SIGTERM);
+            self.signal_matching(os, id, libc::SIGTERM);
         }
         loop {
-            self.reap(os).into_iter().for_each(&mut *sink);
-            if self.slots.is_empty() {
+            self.reap_matching(os, id).into_iter().for_each(&mut *sink);
+            if !self.slots.iter().any(|s| id.is_none_or(|id| id == s.id)) {
                 return Ok(());
             }
             let now = os.now();
             match killed_at {
                 None if now - start >= grace => {
-                    self.signal_all(os, libc::SIGKILL);
+                    self.signal_matching(os, id, libc::SIGKILL);
                     killed_at = Some(now);
                 }
                 Some(t) if now - t >= KILL_WAIT => return Err(Stuck),
@@ -118,9 +158,11 @@ impl Procs {
         }
     }
 
-    fn signal_all(&self, os: &mut dyn Os, sig: i32) {
+    fn signal_matching(&self, os: &mut dyn Os, id: Option<&str>, sig: i32) {
         for s in &self.slots {
-            os.killpg(s.pid, sig);
+            if id.is_none_or(|id| id == s.id) {
+                os.killpg(s.pid, sig);
+            }
         }
     }
 }
@@ -233,6 +275,99 @@ pub(crate) mod tests {
         fn sleep(&mut self, d: Duration) {
             self.clock += d;
         }
+    }
+
+    #[test]
+    fn stop_one_other_survives() {
+        let mut os = FakeOs::default();
+        os.app(10, libc::SIGKILL);
+        os.app(11, libc::SIGKILL);
+        let mut p = Procs::new(2);
+        p.add("a", 10);
+        p.add("launcher", 11);
+        let mut seen = Vec::new();
+        assert_eq!(
+            p.terminate_id(&mut os, "a", &mut |e| seen.push(e)),
+            Ok(Ok(()))
+        );
+        assert_eq!(
+            seen,
+            [Exited {
+                id: "a".into(),
+                pid: 10,
+                status: 128 + libc::SIGKILL
+            }]
+        );
+        assert_eq!(
+            os.sent,
+            [
+                (Duration::ZERO, 10, libc::SIGTERM),
+                (STOP_GRACE, 10, libc::SIGKILL)
+            ]
+        );
+        assert!(os.alive.contains_key(&11));
+        assert!(!p.is_full());
+    }
+
+    #[test]
+    fn stop_unknown_id_refused() {
+        let mut os = FakeOs::default();
+        os.app(11, libc::SIGTERM);
+        let mut p = Procs::new(1);
+        p.add("launcher", 11);
+        assert_eq!(
+            p.terminate_id(&mut os, "missing", &mut |_| panic!("unexpected exit")),
+            Err(UnknownId)
+        );
+        assert!(os.sent.is_empty());
+        assert!(p.is_full());
+    }
+
+    #[test]
+    fn stop_duplicate_and_stuck_slots() {
+        let mut os = FakeOs::default();
+        os.app(10, libc::SIGTERM);
+        os.app(11, 0);
+        os.app(12, libc::SIGTERM);
+        let mut p = Procs::new(3);
+        p.add("a", 10);
+        p.add("a", 11);
+        p.add("launcher", 12);
+        let mut seen = Vec::new();
+        assert_eq!(
+            p.terminate_id(&mut os, "a", &mut |e| seen.push(e)),
+            Ok(Err(Stuck))
+        );
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].pid, 10);
+        assert!(p.is_full() == false);
+        assert_eq!(
+            os.sent.iter().map(|s| s.1).collect::<Vec<_>>(),
+            [10, 11, 11]
+        );
+        assert!(os.clock >= STOP_GRACE + KILL_WAIT);
+        assert!(os.alive.contains_key(&12));
+        assert_eq!(p.terminate_id(&mut os, "a", &mut |_| {}), Ok(Err(Stuck)));
+        assert!(p.slots.iter().any(|s| s.pid == 11));
+    }
+
+    #[test]
+    fn stop_pre_reaps_only_matching_leaders() {
+        let mut os = FakeOs::default();
+        os.gone.insert(10, 0);
+        os.gone.insert(11, 0);
+        let mut p = Procs::new(2);
+        p.add("a", 10);
+        p.add("b", 11);
+        let mut seen = Vec::new();
+        assert_eq!(
+            p.terminate_id(&mut os, "a", &mut |e| seen.push(e)),
+            Ok(Ok(()))
+        );
+        assert_eq!(seen.len(), 1);
+        assert!(os.sent.is_empty());
+        assert_eq!(os.gone.get(&11), Some(&0));
+        assert_eq!(p.slots.len(), 1);
     }
 
     #[test]

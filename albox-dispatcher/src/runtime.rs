@@ -60,6 +60,7 @@ pub struct Exited {
     pub status: i32,
 }
 pub trait SpawnPeer {
+    fn stop(&mut self, id: &AppId) -> Result<(), String>;
     fn stop_all(&mut self) -> Result<(), String>;
     fn spawn(&mut self, id: &AppId, fd: &OwnedFd) -> Result<i32, String>;
     fn poll_exited(&mut self) -> Result<Vec<Exited>, String> {
@@ -304,6 +305,14 @@ fn parse_exited(received: Received) -> Result<Exited, String> {
 }
 
 impl SpawnPeer for IpcSpawn {
+    fn stop(&mut self, id: &AppId) -> Result<(), String> {
+        let reply = self.request("stop", json!({"id": id.as_str()}), None)?;
+        if reply.message.kind == Kind::Reply {
+            Ok(())
+        } else {
+            Err(error_code(&reply.message))
+        }
+    }
     fn stop_all(&mut self) -> Result<(), String> {
         let reply = self.request("stop_all", json!({}), None)?;
         if reply.message.kind == Kind::Reply {
@@ -1293,6 +1302,10 @@ mod tests {
         pid_override: Option<i32>,
     }
     impl SpawnPeer for FakeSpawn {
+        fn stop(&mut self, id: &AppId) -> Result<(), String> {
+            self.calls.push(format!("stop:{}", id.as_str()));
+            Ok(())
+        }
         fn stop_all(&mut self) -> Result<(), String> {
             self.calls.push("stop_all".into());
             self.live = 0;
@@ -2138,6 +2151,52 @@ mod tests {
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();
         let _ = Kind::Event;
+    }
+
+    #[test]
+    fn stop_connection_buffers_exit_and_reports_error() {
+        use albox_ipc::Connection;
+        use std::os::unix::net::UnixListener;
+        let path = std::env::temp_dir().join(format!(
+            "dispatcher-stop-events-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let conn = Connection::new(stream, Duration::from_secs(2)).unwrap();
+            let req = conn.receive().unwrap();
+            assert_eq!(req.message.op, "stop");
+            assert_eq!(req.message.payload, json!({"id":"a"}));
+            assert!(req.fd.is_none());
+            conn.send_event("exited", json!({"id":"a","pid":77,"status":0}))
+                .unwrap();
+            conn.reply(req.message.id, &req.message.op, json!({}), None)
+                .unwrap();
+            let req = conn.receive().unwrap();
+            conn.reply_error(
+                req.message.id,
+                &req.message.op,
+                "unknown_id",
+                "app not tracked",
+            )
+            .unwrap();
+        });
+        let mut spawn = IpcSpawn::new(path.clone(), Duration::from_secs(9));
+        let id = AppId::parse(b"a").unwrap();
+        spawn.stop(&id).unwrap();
+        assert_eq!(
+            spawn.poll_exited().unwrap(),
+            [Exited {
+                id: id.clone(),
+                pid: 77,
+                status: 0
+            }]
+        );
+        assert_eq!(spawn.stop(&id), Err("unknown_id".into()));
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
