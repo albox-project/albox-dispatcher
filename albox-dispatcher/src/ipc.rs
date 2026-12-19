@@ -108,14 +108,19 @@ mod tests {
     #[test]
     fn operations_accept_only_id_payloads() {
         assert_eq!(
-            parse_request(&msg("launch", json!({"id":"demo"}))),
-            Ok(Request::Launch(AppId::parse(b"demo").unwrap()))
+            parse_request(&msg("launch", json!({"id":"com.albox.app.demo"}))),
+            Ok(Request::Launch(
+                AppId::parse(b"com.albox.app.demo").unwrap()
+            ))
         );
         for (op, payload) in [
-            ("launch", json!({"id":"demo","command":"/bin/sh"})),
-            ("stop", json!({"id":"demo","args":[]})),
+            (
+                "launch",
+                json!({"id":"com.albox.app.demo","command":"/bin/sh"}),
+            ),
+            ("stop", json!({"id":"com.albox.app.demo","args":[]})),
             ("activate", json!({"id":"../demo"})),
-            ("list", json!({"id":"demo"})),
+            ("list", json!({"id":"com.albox.app.demo"})),
         ] {
             assert_eq!(parse_request(&msg(op, payload)), Err(Refusal::BadRequest));
         }

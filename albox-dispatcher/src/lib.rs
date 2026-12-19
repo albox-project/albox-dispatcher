@@ -2,4 +2,4 @@
 pub mod catalog;
 pub mod ipc;
 pub mod runtime;
-pub use catalog::{AppManifest, Catalog, CatalogError, PreferenceAcl};
+pub use catalog::{AppManifest, Catalog, CatalogError};

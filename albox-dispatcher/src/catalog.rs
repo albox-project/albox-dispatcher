@@ -1,5 +1,5 @@
 //! Catalog of trusted app manifests under `/usr/apps`.
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use spawn_core::{check_path_under, AppId, FileKind, PathError, PathStat, RealStat, APPS_ROOT};
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,19 +12,6 @@ pub struct AppManifest {
     pub name: String,
     pub icon: String,
     pub command: PathBuf,
-    #[serde(default)]
-    pub preferences: PreferenceAcl,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct PreferenceAcl {
-    #[serde(default)]
-    pub read: Vec<String>,
-    #[serde(default)]
-    pub write: Vec<String>,
-    #[serde(default)]
-    pub subscribe: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -167,40 +154,20 @@ fn validate_manifest(
     }
     check_path_under(&manifest.command, root, stat)
         .map_err(|e| format!("unsafe command: {e:?}"))?;
-    for key in manifest
-        .preferences
-        .read
-        .iter()
-        .chain(&manifest.preferences.write)
-        .chain(&manifest.preferences.subscribe)
-    {
-        if !valid_preference_key(key) {
-            return Err(format!("invalid preference key {key:?}"));
-        }
+    if !valid_app_id(&manifest.id) {
+        return Err("invalid app id".into());
     }
     Ok(())
 }
 
-fn valid_preference_key(key: &str) -> bool {
-    if key.len() > 64 {
-        return false;
-    }
-    let Some((owner, name)) = key.split_once('.') else {
-        return false;
-    };
-    if name.contains('.') {
-        return false;
-    }
-    fn segment(value: &str) -> bool {
-        let bytes = value.as_bytes();
-        !bytes.is_empty()
-            && bytes.len() <= 32
-            && bytes[0].is_ascii_lowercase()
-            && bytes[1..]
-                .iter()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
-    }
-    segment(owner) && segment(name)
+fn valid_app_id(id: &str) -> bool {
+    id.len() <= 64
+        && id.strip_prefix("com.albox.app.").is_some_and(|tail| {
+            !tail.is_empty()
+                && tail
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
 }
 
 #[cfg(test)]
@@ -260,7 +227,7 @@ mod tests {
                 std::thread::current().id()
             ));
             let _ = fs::remove_dir_all(&root);
-            let app = root.join("demo");
+            let app = root.join("com.albox.app.demo");
             fs::create_dir_all(&app).unwrap();
             let manifest = app.join("app.toml");
             let command = app.join("run");
@@ -269,7 +236,7 @@ mod tests {
             fs::write(
                 &manifest,
                 format!(
-                    "id='demo'\nname='Demo'\nicon='demo.png'\ncommand='{}'\n",
+                    "id='com.albox.app.demo'\nname='Demo'\nicon='demo.png'\ncommand='{}'\n",
                     command.display()
                 ),
             )
@@ -290,24 +257,95 @@ mod tests {
     }
 
     #[test]
-    fn typed_preference_acl_accepts_string_keys_and_rejects_invalid_keys() {
+    fn app_id_scheme_scans_every_invalid_case() {
+        let mut invalid: Vec<String> = [
+            "demo",
+            "com.albox.system.demo",
+            "com.albox.app.",
+            "com.albox.app.Demo",
+            "com.albox.app.de_mo",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        invalid.push(format!("com.albox.app.{}", "a".repeat(51)));
+        for (index, id) in invalid.into_iter().enumerate() {
+            let root = std::env::temp_dir()
+                .join(format!("dispatcher-id-scan-{}-{index}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let app = root.join(&id);
+            fs::create_dir_all(&app).unwrap();
+            let command = app.join("run");
+            fs::write(&command, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
+            let manifest = app.join("app.toml");
+            fs::write(
+                &manifest,
+                format!(
+                    "id='{id}'\nname='Demo'\nicon='i'\ncommand='{}'\n",
+                    command.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&manifest, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+            let stat = TestStat::new(&root);
+            assert!(
+                Catalog::scan_with_stat(&root, &stat)
+                    .unwrap()
+                    .find(&id)
+                    .is_none(),
+                "catalog accepted {id}"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+        let f = Fixture::new();
+        assert!(f
+            .scan(&TestStat::new(&f.root))
+            .find("com.albox.app.demo")
+            .is_some());
+        fs::remove_dir_all(f.root).unwrap();
+        println!("APP_ID_SCHEME PASS");
+    }
+
+    #[test]
+    fn manifest_no_preferences() {
         let fixture = Fixture::new();
         let stat = TestStat::new(&fixture.root);
-        fs::write(&fixture.manifest, format!("id='demo'\nname='Demo'\nicon='demo.png'\ncommand='{}'\n[preferences]\nread=['session.launcher_id']\nwrite=['app.volume']\nsubscribe=['app.volume']\n", fixture.command.display())).unwrap();
-        assert!(fixture.scan(&stat).find("demo").is_some());
-        for invalid_key in [
-            "Invalid.key",
-            "owner.name.extra",
-            "owner.",
-            "owner.abcdefghijklmnopqrstuvwxyz1234567",
-        ] {
-            fs::write(&fixture.manifest, format!("id='demo'\nname='Demo'\nicon='demo.png'\ncommand='{}'\n[preferences]\nread=['{}']\n", fixture.command.display(), invalid_key)).unwrap();
-            assert!(
-                fixture.scan(&stat).find("demo").is_none(),
-                "accepted key {invalid_key}"
-            );
-        }
-        println!("DISPATCHER_PREFERENCE_ACL PASS");
+        fs::write(&fixture.manifest,format!("id='com.albox.app.demo'\nname='Demo'\nicon='demo.png'\ncommand='{}'\n[preferences]\nread=['x.y']\n",fixture.command.display())).unwrap();
+        assert!(fixture.scan(&stat).find("com.albox.app.demo").is_none());
+        fs::write(
+            &fixture.manifest,
+            format!(
+                "id='com.albox.app.demo'\nname='Demo'\nicon='demo.png'\ncommand='{}'\n",
+                fixture.command.display()
+            ),
+        )
+        .unwrap();
+        assert!(fixture.scan(&stat).find("com.albox.app.demo").is_some());
+        println!("MANIFEST_NO_PREFERENCES PASS");
+        fs::remove_dir_all(fixture.root).unwrap();
+    }
+
+    #[test]
+    fn rejects_non_app_scheme_even_when_directory_matches() {
+        let fixture = Fixture::new();
+        let bad = fixture.root.join("demo");
+        fs::rename(&fixture.app, &bad).unwrap();
+        let command = bad.join("run");
+        let manifest = bad.join("app.toml");
+        fs::write(
+            &manifest,
+            format!(
+                "id='demo'\nname='Demo'\nicon='i'\ncommand='{}'\n",
+                command.display()
+            ),
+        )
+        .unwrap();
+        let stat = TestStat::new(&fixture.root);
+        assert!(fixture.scan(&stat).find("demo").is_none());
+        println!("APP_ID_CATALOG_REJECT PASS");
         fs::remove_dir_all(fixture.root).unwrap();
     }
 
@@ -315,14 +353,14 @@ mod tests {
     fn manifest_only_and_rescan_bad_manifest() {
         let fixture = Fixture::new();
         let stat = TestStat::new(&fixture.root);
-        assert!(fixture.scan(&stat).find("demo").is_some());
+        assert!(fixture.scan(&stat).find("com.albox.app.demo").is_some());
         println!("MANIFEST_ONLY PASS");
         fs::write(
             &fixture.manifest,
             "id='wrong'\nname='Demo'\nicon='i'\ncommand='/bin/sh'\n",
         )
         .unwrap();
-        assert!(fixture.scan(&stat).find("demo").is_none());
+        assert!(fixture.scan(&stat).find("com.albox.app.demo").is_none());
         println!("CATALOG_RESCAN_BAD_MANIFEST PASS");
         fs::remove_dir_all(fixture.root).unwrap();
     }
@@ -422,7 +460,7 @@ mod tests {
                 }
             }
             assert!(
-                fixture.scan(&stat).find("demo").is_none(),
+                fixture.scan(&stat).find("com.albox.app.demo").is_none(),
                 "accepted mutation {change:?}"
             );
             fs::remove_dir_all(fixture.root).unwrap();
