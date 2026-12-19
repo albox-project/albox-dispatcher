@@ -7,6 +7,8 @@ use spawn_core::AppId;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     List,
+    Snapshot,
+    Subscribe(albox_ipc::Cursor),
     Launch(AppId),
     Stop(AppId),
     Activate(AppId),
@@ -24,6 +26,18 @@ pub fn parse_request(message: &Message) -> Result<Request, Refusal> {
     let object = message.payload.as_object().ok_or(Refusal::BadRequest)?;
     match message.op.as_str() {
         "list" if object.is_empty() => Ok(Request::List),
+        "snapshot" if object.is_empty() => Ok(Request::Snapshot),
+        "subscribe" if object.len() == 2 => {
+            let epoch = object
+                .get("epoch")
+                .and_then(Value::as_u64)
+                .ok_or(Refusal::BadRequest)?;
+            let seq = object
+                .get("seq")
+                .and_then(Value::as_u64)
+                .ok_or(Refusal::BadRequest)?;
+            Ok(Request::Subscribe(albox_ipc::Cursor { epoch, seq }))
+        }
         "launch" | "stop" | "activate" => {
             if object.len() != 1 {
                 return Err(Refusal::BadRequest);
@@ -53,7 +67,7 @@ pub fn parse_request(message: &Message) -> Result<Request, Refusal> {
             }
             Ok(Request::IdentifyPid(pid as i32))
         }
-        "list" => Err(Refusal::BadRequest),
+        "list" | "snapshot" | "subscribe" => Err(Refusal::BadRequest),
         _ => Err(Refusal::UnknownOp),
     }
 }
@@ -73,6 +87,7 @@ pub fn handle(
     control: &mut impl AppControl,
 ) -> Result<Value, String> {
     match request {
+        Request::Snapshot | Request::Subscribe(_) => Err("subscription requires broker".into()),
         Request::List => Ok(
             json!({"apps": catalog.list().map(|a| json!({"id":a.id,"name":a.name,"icon":a.icon})).collect::<Vec<_>>()}),
         ),
@@ -121,6 +136,23 @@ mod tests {
             ("stop", json!({"id":"com.albox.app.demo","args":[]})),
             ("activate", json!({"id":"../demo"})),
             ("list", json!({"id":"com.albox.app.demo"})),
+        ] {
+            assert_eq!(parse_request(&msg(op, payload)), Err(Refusal::BadRequest));
+        }
+        assert_eq!(
+            parse_request(&msg("snapshot", json!({}))),
+            Ok(Request::Snapshot)
+        );
+        assert_eq!(
+            parse_request(&msg("subscribe", json!({"epoch":1,"seq":0}))),
+            Ok(Request::Subscribe(albox_ipc::Cursor { epoch: 1, seq: 0 }))
+        );
+        for (op, payload) in [
+            ("snapshot", json!({"key":"system.boot.launcher_app_id"})),
+            ("subscribe", json!({"epoch":1})),
+            ("subscribe", json!({"epoch":-1,"seq":0})),
+            ("subscribe", json!({"epoch":1,"seq":"0"})),
+            ("subscribe", json!({"epoch":1,"seq":0,"extra":true})),
         ] {
             assert_eq!(parse_request(&msg(op, payload)), Err(Refusal::BadRequest));
         }

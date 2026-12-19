@@ -3,8 +3,8 @@ use crate::ipc::AppControl;
 use crate::Catalog;
 use albox_ipc::broker::DISPATCHER_ID;
 use albox_ipc::{
-    recv_message, send_message, BusClient, Client, Connection, Deadline, Error as IpcError, Kind,
-    Message, Received, MAX_REPLY_LEN, MAX_REQUEST_LEN,
+    recv_message, send_message, BusClient, Client, Connection, Cursor, Deadline, Error as IpcError,
+    EventLog, Kind, Message, Received, MAX_REPLY_LEN, MAX_REQUEST_LEN,
 };
 use serde_json::{json, Value};
 use spawn_core::AppId;
@@ -42,6 +42,9 @@ pub trait ControlPeer {
         self.ready().map(Some)
     }
     fn mint_client(&mut self, label: &str, kind: &str) -> Result<OwnedFd, String>;
+    fn activate_app(&mut self, _id: &str) -> Result<(), String> {
+        Err("activate_unavailable".into())
+    }
     fn show_error(&mut self, reason: &str) -> Result<(), String>;
     fn clear_error(&mut self) -> Result<(), String>;
 }
@@ -101,6 +104,9 @@ impl ControlPeer for IpcControl {
             return Err(error_code(&received.message));
         }
         received.fd.ok_or_else(|| "missing_client_fd".into())
+    }
+    fn activate_app(&mut self, id: &str) -> Result<(), String> {
+        self.control_request("activate_app", json!({"label":id}))
     }
     fn show_error(&mut self, reason: &str) -> Result<(), String> {
         self.control_request("show_error", json!({"reason":reason}))
@@ -492,6 +498,7 @@ pub struct DispatcherState<C, S> {
     last_launcher_id: Option<AppId>,
     restart_at: Option<Instant>,
     supervisor: LauncherSupervisor,
+    events: EventLog,
 }
 #[derive(Debug, Clone)]
 pub struct PidIdentity {
@@ -521,6 +528,34 @@ fn record_pid<C, S>(state: &mut DispatcherState<C, S>, id: &AppId, pid: i32) {
         );
     }
 }
+fn event_epoch() -> u64 {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    };
+    static SEED: OnceLock<u64> = OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seed = *SEED.get_or_init(|| {
+        let mut bytes = [0u8; 8];
+        let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| {
+            use std::io::Read;
+            f.read_exact(&mut bytes)
+        });
+        u64::from_ne_bytes(bytes)
+    });
+    seed.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+impl<C, S> DispatcherState<C, S> {
+    fn snapshot(&self) -> Value {
+        let head = self.events.head();
+        json!({
+            "apps":self.catalog.list().map(|a| json!({"id":a.id,"name":a.name,"icon":a.icon})).collect::<Vec<_>>(),
+            "running":self.slots.iter().map(AppId::as_str).collect::<Vec<_>>(),
+            "cursor":{"epoch":head.epoch,"seq":head.seq},
+        })
+    }
+}
 impl<C, S> DispatcherState<C, S> {
     pub fn new(catalog: Catalog, spawn: S) -> Self {
         Self {
@@ -534,6 +569,7 @@ impl<C, S> DispatcherState<C, S> {
             last_launcher_id: None,
             restart_at: None,
             supervisor: LauncherSupervisor::default(),
+            events: EventLog::new(event_epoch(), 128),
         }
     }
 }
@@ -567,23 +603,38 @@ impl<C: ControlPeer, S: SpawnPeer> AppControl for Dispatcher<C, S> {
         state.slots.push(id.clone());
         state.slot_pids.insert(id.clone(), pid);
         record_pid(&mut state, id, pid);
+        state
+            .events
+            .push(json!({"type":"started","id":id.as_str(),"pid":pid}));
         Ok(json!({"id":id.as_str()}))
     }
     fn stop(&mut self, id: &AppId) -> Result<Value, String> {
         let mut s = self.state.lock().map_err(|_| "dispatcher state poisoned")?;
-        s.slots.retain(|x| x != id);
-        if let Some(pid) = s.slot_pids.remove(id) {
-            s.pids.lock().unwrap().remove(&pid);
+        if !s.slots.contains(id) {
+            return Err("app is not running".into());
+        }
+        s.spawn.stop(id)?;
+        let _ = process_exited(&mut s, &mut |_| {});
+        if s.slots.contains(id) {
+            s.slots.retain(|x| x != id);
+            if let Some(pid) = s.slot_pids.remove(id) {
+                s.pids.lock().unwrap().remove(&pid);
+                s.events
+                    .push(json!({"type":"stopped","id":id.as_str(),"pid":pid}));
+            }
         }
         Ok(json!({"id":id.as_str()}))
     }
     fn activate(&mut self, id: &AppId) -> Result<Value, String> {
-        let s = self.state.lock().map_err(|_| "dispatcher state poisoned")?;
-        if s.slots.contains(id) {
-            Ok(json!({"id":id.as_str()}))
-        } else {
-            Err("app is not running".into())
+        let mut s = self.state.lock().map_err(|_| "dispatcher state poisoned")?;
+        if !s.slots.contains(id) {
+            return Err("app is not running".into());
         }
+        s.control
+            .as_mut()
+            .ok_or("control_disconnected")?
+            .activate_app(id.as_str())?;
+        Ok(json!({"id":id.as_str()}))
     }
     fn identify_pid(&mut self, pid: i32) -> Result<Value, String> {
         let mut p = self.pids.lock().map_err(|_| "pid table poisoned")?;
@@ -653,6 +704,11 @@ fn start_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
     registry_budget: Duration,
     spawn_timeout: Duration,
 ) -> Result<AppId, LauncherFailureInfo> {
+    state.launcher = None;
+    state.events = EventLog::new(event_epoch(), 128);
+    state.slots.clear();
+    state.slot_pids.clear();
+    state.pids.lock().unwrap().clear();
     state
         .spawn
         .stop_all()
@@ -661,10 +717,6 @@ fn start_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
         .spawn
         .poll_exited()
         .map_err(|_| LauncherFailureInfo::new("spawn_events_failed"))?;
-    state.slots.clear();
-    state.slot_pids.clear();
-    state.pids.lock().unwrap().clear();
-    state.launcher = None;
     state.restart_at = None;
     let id_text = registry_id(registry, registry_budget).map_err(LauncherFailureInfo::new)?;
     let id = AppId::parse(id_text.as_bytes())
@@ -699,6 +751,9 @@ fn start_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
     state.slots.push(id.clone());
     state.slot_pids.insert(id.clone(), pid);
     record_pid(state, &id, pid);
+    state
+        .events
+        .push(json!({"type":"started","id":id.as_str(),"pid":pid}));
     state.launcher = Some(RunningLauncher {
         id: id.clone(),
         pid,
@@ -720,14 +775,7 @@ fn restart_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
         return Err(LauncherFailureInfo::new("unknown_launcher_id"));
     }
     if state.slots.contains(&id) {
-        if let Some(pid) = state.slot_pids.get(&id).copied() {
-            state.launcher = Some(RunningLauncher {
-                id: id.clone(),
-                pid,
-                started: Instant::now(),
-            });
-            return Ok(id);
-        }
+        return Err(LauncherFailureInfo::new("launcher_id_occupied"));
     }
     let control = state
         .control
@@ -757,6 +805,9 @@ fn restart_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
     state.slots.push(id.clone());
     state.slot_pids.insert(id.clone(), pid);
     record_pid(state, &id, pid);
+    state
+        .events
+        .push(json!({"type":"started","id":id.as_str(),"pid":pid}));
     state.launcher = Some(RunningLauncher {
         id: id.clone(),
         pid,
@@ -801,6 +852,7 @@ fn process_exited<C: ControlPeer, S: SpawnPeer, L: FnMut(&str)>(
         Ok(events) => events,
         Err(error) => {
             let launcher = state.launcher.take();
+            state.events = EventLog::new(event_epoch(), 128);
             state.slots.clear();
             state.slot_pids.clear();
             state.pids.lock().unwrap().clear();
@@ -829,6 +881,7 @@ fn process_exited<C: ControlPeer, S: SpawnPeer, L: FnMut(&str)>(
         if state.slot_pids.get(&event.id) == Some(&event.pid) {
             state.slot_pids.remove(&event.id);
             state.slots.retain(|slot| slot != &event.id);
+            state.events.push(json!({"type":"exited","id":event.id.as_str(),"pid":event.pid,"status":event.status}));
         }
         if state
             .launcher
@@ -1021,6 +1074,7 @@ pub fn run_until<C, S, R, F, Stop, Log>(
     }
     if let Ok(mut guard) = state.lock() {
         let _ = guard.spawn.stop_all();
+        guard.events = EventLog::new(event_epoch(), 128);
         guard.slots.clear();
         guard.slot_pids.clear();
         guard.pids.lock().unwrap().clear();
@@ -1068,6 +1122,114 @@ fn enqueue_worker(tx: &mpsc::SyncSender<Message>, req: &Message) -> Result<(), W
     })
 }
 
+fn request_log(message: &Message, ok: bool) -> Option<String> {
+    let from = message.from.as_deref()?;
+    if !matches!(message.op.as_str(), "launch" | "stop" | "activate") {
+        return None;
+    }
+    let request = crate::ipc::parse_request(message).ok()?;
+    let id = match request {
+        crate::ipc::Request::Launch(id)
+        | crate::ipc::Request::Stop(id)
+        | crate::ipc::Request::Activate(id) => id,
+        _ => return None,
+    };
+    Some(format!(
+        "DISPATCHER_REQUEST from={from} op={} id={} result={}",
+        message.op,
+        id.as_str(),
+        if ok { "ok" } else { "refused" }
+    ))
+}
+
+// Registry I/O must happen outside the state lock: the broker's PID verifier
+// reads the independent PID table while registry requests are in flight.
+fn launcher_authorized<C, S>(
+    state: &SharedState<C, S>,
+    registry: &mut impl RegistryPeer,
+    from: &str,
+) -> bool {
+    let Ok(current) = registry.launcher_id() else {
+        return false;
+    };
+    if current != from {
+        return false;
+    }
+    let Ok(state) = state.lock() else {
+        return false;
+    };
+    state.control.is_some()
+        && state.catalog.find(from).is_some()
+        && state.launcher.as_ref().is_some_and(|launcher| {
+            launcher.id.as_str() == from && state.slot_pids.get(&launcher.id) == Some(&launcher.pid)
+        })
+}
+
+// The worker and the tests share this result-to-log path: success is logged
+// only after the actual peer operation acknowledges it.
+fn execute_worker_request<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
+    req: &Message,
+    worker: &mut Dispatcher<C, S>,
+    registry: &mut R,
+    subscriber: &mut Option<(String, Cursor)>,
+    on_log: &mut impl FnMut(&str),
+) -> Result<Value, String> {
+    let from = req.from.as_deref().unwrap_or("");
+    let parsed = crate::ipc::parse_request(&req);
+    let app = from.starts_with("com.albox.app.");
+    let authorized = !app || launcher_authorized(&worker.state, registry, from);
+    if app && !authorized {
+        *subscriber = None;
+    }
+    let result = if !authorized {
+        Err("permission_denied".into())
+    } else {
+        match parsed {
+            Ok(crate::ipc::Request::Snapshot) => {
+                let state = worker
+                    .state
+                    .lock()
+                    .map_err(|_| "state poisoned".to_string());
+                state.map(|state| state.snapshot())
+            }
+            Ok(crate::ipc::Request::Subscribe(cursor)) => {
+                let replay = worker
+                    .state
+                    .lock()
+                    .map_err(|_| "state poisoned".to_string())
+                    .and_then(|state| {
+                        state
+                            .events
+                            .since(cursor)
+                            .map_err(|gap| format!("gap epoch={} seq={}", gap.epoch, gap.seq))
+                    });
+                match replay {
+                    Ok(_) => {
+                        *subscriber = Some((from.to_owned(), cursor));
+                        Ok(json!({"cursor":{"epoch":cursor.epoch,"seq":cursor.seq}}))
+                    }
+                    Err(e) => {
+                        *subscriber = None;
+                        Err(e)
+                    }
+                }
+            }
+            Ok(crate::ipc::Request::IdentifyPid(_)) => Err("permission_denied".into()),
+            Ok(
+                crate::ipc::Request::Launch(ref id)
+                | crate::ipc::Request::Stop(ref id)
+                | crate::ipc::Request::Activate(ref id),
+            ) if app && from == id.as_str() => Err("launcher_self_control".into()),
+            Ok(request) => crate::ipc::handle(request, &worker.catalog.clone(), worker),
+            Err(e) => Err(format!("{e:?}")),
+        }
+    };
+    if let Some(line) = request_log(&req, result.is_ok()) {
+        on_log(&line);
+    }
+    result
+}
+
 /// Serve broker requests; handlers run on a single worker without holding the bus lock.
 pub fn serve_bus<C, S>(
     bus: Bus,
@@ -1089,15 +1251,99 @@ where
             pids: worker_pids,
             catalog: worker_catalog.clone(),
         };
-        while let Ok(req) = rx.recv() {
-            let result = handle_dispatcher_message(&req, &worker_catalog, &mut worker);
-            if let Ok(mut b) = worker_bus.lock() {
-                match result {
-                    Ok(v) => {
-                        let _ = b.reply(&req, v);
+        // The worker owns the subscription cursor. The log is the bounded live queue;
+        // polling it under the state lock prevents a replay/live handover race.
+        let mut subscriber: Option<(String, Cursor)> = None;
+        let mut registry = IpcRegistry::new(worker_bus.clone());
+        loop {
+            let req = match rx.recv_timeout(Duration::from_millis(40)) {
+                Ok(req) => Some(req),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            if let Some(req) = req {
+                let result = execute_worker_request(
+                    &req,
+                    &mut worker,
+                    &mut registry,
+                    &mut subscriber,
+                    &mut |line| eprintln!("{line}"),
+                );
+                if let Ok(mut b) = worker_bus.lock() {
+                    match result {
+                        Ok(v) => {
+                            let _ = b.reply(&req, v);
+                        }
+                        Err(e) => {
+                            let _ = b.reply_error(
+                                &req,
+                                if e == "permission_denied" {
+                                    "permission_denied"
+                                } else if e.starts_with("gap ") {
+                                    "gap"
+                                } else {
+                                    "refused"
+                                },
+                                &e,
+                            );
+                        }
                     }
-                    Err(e) => {
-                        let _ = b.reply_error(&req, "refused", &e);
+                }
+            }
+            if let Some((ref id, ref mut cursor)) = subscriber {
+                if !launcher_authorized(&worker.state, &mut registry, id) {
+                    subscriber = None;
+                    continue;
+                }
+                let pending = worker
+                    .state
+                    .lock()
+                    .map_err(|_| "state poisoned".to_string())
+                    .and_then(|state| {
+                        state
+                            .events
+                            .since(*cursor)
+                            .map_err(|gap| format!("gap epoch={} seq={}", gap.epoch, gap.seq))
+                    });
+                match pending {
+                    Ok(events) => {
+                        for event in events {
+                            // A successful write is not a delivery acknowledgement. On disconnect
+                            // the client must resume from its own saved cursor.
+                            let sent = worker_bus
+                                .lock()
+                                .ok()
+                                .and_then(|mut b| {
+                                    b.send_event(
+                                        id,
+                                        "app_state",
+                                        serde_json::to_value(&event).ok()?,
+                                    )
+                                    .ok()
+                                })
+                                .is_some();
+                            if !sent {
+                                subscriber = None;
+                                break;
+                            }
+                            *cursor = Cursor {
+                                epoch: event.epoch,
+                                seq: event.seq,
+                            };
+                        }
+                    }
+                    Err(_) => {
+                        if let Ok(state) = worker.state.lock() {
+                            let head = state.events.head();
+                            if let Ok(mut b) = worker_bus.lock() {
+                                let _ = b.send_event(
+                                    id,
+                                    "app_state_gap",
+                                    json!({"epoch":head.epoch,"seq":head.seq}),
+                                );
+                            }
+                        }
+                        subscriber = None;
                     }
                 }
             }
@@ -1141,7 +1387,20 @@ where
                     }
                     continue;
                 }
-                if !(from == "root" || from.starts_with("com.albox.system.")) {
+                if !(from == "root"
+                    || from.starts_with("com.albox.system.")
+                    || from.starts_with("com.albox.app."))
+                {
+                    let _ = bus.lock().unwrap().reply_error(
+                        &req,
+                        "permission_denied",
+                        "permission_denied",
+                    );
+                    continue;
+                }
+                // Never make an unverified app wait behind a slow spawn. A busy
+                // state cannot prove a live launcher identity, so fail closed.
+                if from.starts_with("com.albox.app.") && dispatcher.state.try_lock().is_err() {
                     let _ = bus.lock().unwrap().reply_error(
                         &req,
                         "permission_denied",
@@ -1189,27 +1448,33 @@ mod tests {
     }
 
     fn catalog_for_id(app_id: &str) -> Catalog {
+        catalog_for_ids(&[app_id])
+    }
+    fn catalog_for_ids(app_ids: &[&str]) -> Catalog {
+        use std::os::unix::fs::PermissionsExt;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "dispatcher-runtime-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        let app = root.join(app_id);
-        std::fs::create_dir_all(&app).unwrap();
-        let command = app.join("run");
-        std::fs::write(&command, "#!/bin/sh\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(
-            app.join("app.toml"),
-            format!(
-                "id='{app_id}'\nname='Launcher'\nicon='i'\ncommand='{}'\n",
-                command.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for app_id in app_ids {
+            let app = root.join(app_id);
+            std::fs::create_dir_all(&app).unwrap();
+            let command = app.join("run");
+            std::fs::write(&command, "#!/bin/sh\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(
+                app.join("app.toml"),
+                format!(
+                    "id='{app_id}'\nname='Launcher'\nicon='i'\ncommand='{}'\n",
+                    command.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
         struct TestStat {
             root: std::path::PathBuf,
@@ -1264,6 +1529,13 @@ mod tests {
             let (fd, _peer) = UnixStream::pair().unwrap();
             Ok(fd.into())
         }
+        fn activate_app(&mut self, id: &str) -> Result<(), String> {
+            self.calls.push(format!("activate:{id}"));
+            if self.fail_error.as_deref() == Some("activate") {
+                return Err("activate_failed".into());
+            }
+            Ok(())
+        }
         fn show_error(&mut self, reason: &str) -> Result<(), String> {
             self.calls.push(format!("error:{reason}"));
             if let Some(recorder) = &self.recorder {
@@ -1297,6 +1569,7 @@ mod tests {
         calls: Vec<String>,
         live: usize,
         fail: bool,
+        fail_stop: bool,
         delay: Duration,
         exited: VecDeque<Exited>,
         pid_override: Option<i32>,
@@ -1304,6 +1577,9 @@ mod tests {
     impl SpawnPeer for FakeSpawn {
         fn stop(&mut self, id: &AppId) -> Result<(), String> {
             self.calls.push(format!("stop:{}", id.as_str()));
+            if self.fail_stop {
+                return Err("stop_failed".into());
+            }
             Ok(())
         }
         fn stop_all(&mut self) -> Result<(), String> {
@@ -2591,6 +2867,539 @@ mod tests {
             .unwrap();
         let req = Message::new(Kind::Request, 2, "busy-probe", json!({}));
         assert_eq!(enqueue_worker(&tx, &req), Err(WorkerQueueError::Full));
+    }
+
+    #[test]
+    fn request_log_only_uses_validated_ids_and_real_result() {
+        let mut request = Message::new(
+            Kind::Request,
+            1,
+            "launch",
+            json!({"id":"com.albox.app.second"}),
+        );
+        request.from = Some("com.albox.app.launcher".into());
+        assert_eq!(request_log(&request,true).as_deref(),Some("DISPATCHER_REQUEST from=com.albox.app.launcher op=launch id=com.albox.app.second result=ok"));
+        assert_eq!(request_log(&request,false).as_deref(),Some("DISPATCHER_REQUEST from=com.albox.app.launcher op=launch id=com.albox.app.second result=refused"));
+        request.payload = json!({"id":"../bad","command":"/bin/sh"});
+        assert_eq!(request_log(&request, true), None);
+    }
+
+    #[test]
+    fn worker_logs_actual_peer_outcomes_without_forged_success() {
+        struct Registry;
+        impl RegistryPeer for Registry {
+            fn launcher_id(&mut self) -> Result<String, String> {
+                Ok("com.albox.app.launcher".into())
+            }
+        }
+        let catalog = Arc::new(catalog_for_ids(&[
+            "com.albox.app.launcher",
+            "com.albox.app.second",
+        ]));
+        let state: SharedState<FakeControl, FakeSpawn> = Arc::new(Mutex::new(
+            DispatcherState::new((*catalog).clone(), FakeSpawn::default()),
+        ));
+        state.lock().unwrap().control = Some(FakeControl {
+            fail_mint: false,
+            fail_error: None,
+            calls: vec![],
+            ready: VecDeque::new(),
+            poll_count: None,
+            recorder: None,
+        });
+        start_launcher_state(
+            &mut state.lock().unwrap(),
+            &mut Registry,
+            Duration::from_millis(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let mut dispatcher = Dispatcher::new(state.clone(), catalog);
+        let mut subscriber = None;
+        let mut lines = Vec::new();
+        let request = |op, payload| {
+            let mut message = Message::new(Kind::Request, 1, op, payload);
+            message.from = Some("com.albox.app.launcher".into());
+            message
+        };
+        let launch = request("launch", json!({"id":"com.albox.app.second"}));
+        let stop = request("stop", json!({"id":"com.albox.app.second"}));
+        let activate = request("activate", json!({"id":"com.albox.app.second"}));
+        let mut run = |req: &Message, d: &mut Dispatcher<_, _>, lines: &mut Vec<String>| {
+            execute_worker_request(req, d, &mut Registry, &mut subscriber, &mut |line| {
+                lines.push(line.into())
+            })
+        };
+        let head = state.lock().unwrap().events.head();
+        state.lock().unwrap().spawn.fail = true;
+        assert_eq!(
+            run(&launch, &mut dispatcher, &mut lines),
+            Err("spawn_failed".into())
+        );
+        assert_eq!(state.lock().unwrap().events.head(), head);
+        assert_eq!(lines.last().unwrap(),"DISPATCHER_REQUEST from=com.albox.app.launcher op=launch id=com.albox.app.second result=refused");
+        state.lock().unwrap().spawn.fail = false;
+        run(&launch, &mut dispatcher, &mut lines).unwrap();
+        assert_eq!(lines.last().unwrap(),"DISPATCHER_REQUEST from=com.albox.app.launcher op=launch id=com.albox.app.second result=ok");
+        let head = state.lock().unwrap().events.head();
+        state.lock().unwrap().spawn.fail_stop = true;
+        assert_eq!(
+            run(&stop, &mut dispatcher, &mut lines),
+            Err("stop_failed".into())
+        );
+        assert_eq!(state.lock().unwrap().events.head(), head);
+        assert_eq!(lines.last().unwrap(),"DISPATCHER_REQUEST from=com.albox.app.launcher op=stop id=com.albox.app.second result=refused");
+        state.lock().unwrap().control.as_mut().unwrap().fail_error = Some("activate".into());
+        assert_eq!(
+            run(&activate, &mut dispatcher, &mut lines),
+            Err("activate_failed".into())
+        );
+        assert_eq!(state.lock().unwrap().events.head(), head);
+        assert_eq!(lines.last().unwrap(),"DISPATCHER_REQUEST from=com.albox.app.launcher op=activate id=com.albox.app.second result=refused");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.ends_with("result=ok"))
+                .count(),
+            1
+        );
+        state.lock().unwrap().control.as_mut().unwrap().fail_error = None;
+        run(&activate, &mut dispatcher, &mut lines).unwrap();
+        assert_eq!(lines.last().unwrap(),"DISPATCHER_REQUEST from=com.albox.app.launcher op=activate id=com.albox.app.second result=ok");
+        state.lock().unwrap().spawn.fail_stop = false;
+        run(&stop, &mut dispatcher, &mut lines).unwrap();
+        assert_eq!(lines.last().unwrap(),"DISPATCHER_REQUEST from=com.albox.app.launcher op=stop id=com.albox.app.second result=ok");
+    }
+
+    #[test]
+    fn failed_controls_do_not_forge_app_state() {
+        let (catalog, state) = dispatcher_state(FakeSpawn::default());
+        let mut d = Dispatcher::new(state.clone(), catalog);
+        let app = AppId::parse(b"com.albox.app.launcher").unwrap();
+        let head = state.lock().unwrap().events.head();
+        state.lock().unwrap().spawn.fail = true;
+        assert_eq!(d.launch(&app), Err("spawn_failed".into()));
+        assert_eq!(state.lock().unwrap().events.head(), head);
+        state.lock().unwrap().spawn.fail = false;
+        d.launch(&app).unwrap();
+        let head = state.lock().unwrap().events.head();
+        state.lock().unwrap().spawn.fail_stop = true;
+        assert_eq!(d.stop(&app), Err("stop_failed".into()));
+        assert_eq!(state.lock().unwrap().events.head(), head);
+        assert!(state.lock().unwrap().slots.contains(&app));
+        state.lock().unwrap().control.as_mut().unwrap().fail_error = Some("activate".into());
+        assert_eq!(d.activate(&app), Err("activate_failed".into()));
+        assert_eq!(state.lock().unwrap().events.head(), head);
+        state.lock().unwrap().spawn.fail_stop = false;
+        d.stop(&app).unwrap();
+        assert_eq!(state.lock().unwrap().events.head().seq, head.seq + 1);
+    }
+
+    #[test]
+    fn launcher_authorization_follows_live_launcher_kind_and_registry() {
+        struct Registry(String);
+        impl RegistryPeer for Registry {
+            fn launcher_id(&mut self) -> Result<String, String> {
+                if self.0.is_empty() {
+                    Err("registry_unavailable".into())
+                } else {
+                    Ok(self.0.clone())
+                }
+            }
+        }
+        let cat = catalog_for_ids(&["com.albox.app.launcher", "com.albox.app.second"]);
+        let state: SharedState<FakeControl, FakeSpawn> =
+            Arc::new(Mutex::new(DispatcherState::new(cat, FakeSpawn::default())));
+        let launch = AppId::parse(b"com.albox.app.launcher").unwrap();
+        let second = AppId::parse(b"com.albox.app.second").unwrap();
+        {
+            let mut s = state.lock().unwrap();
+            s.slots.extend([launch.clone(), second.clone()]);
+            s.slot_pids.insert(launch.clone(), 11);
+            s.slot_pids.insert(second.clone(), 12);
+        }
+        assert!(!launcher_authorized(
+            &state,
+            &mut Registry(launch.as_str().into()),
+            launch.as_str()
+        ));
+        {
+            let mut s = state.lock().unwrap();
+            s.control = Some(FakeControl {
+                fail_mint: false,
+                fail_error: None,
+                calls: vec![],
+                ready: VecDeque::new(),
+                poll_count: None,
+                recorder: None,
+            });
+            s.launcher = Some(RunningLauncher {
+                id: launch.clone(),
+                pid: 11,
+                started: Instant::now(),
+            });
+        }
+        assert!(launcher_authorized(
+            &state,
+            &mut Registry(launch.as_str().into()),
+            launch.as_str()
+        ));
+        assert!(!launcher_authorized(
+            &state,
+            &mut Registry(second.as_str().into()),
+            launch.as_str()
+        ));
+        assert!(!launcher_authorized(
+            &state,
+            &mut Registry(second.as_str().into()),
+            second.as_str()
+        ));
+        assert!(!launcher_authorized(
+            &state,
+            &mut Registry("".into()),
+            launch.as_str()
+        ));
+        state.lock().unwrap().launcher = None;
+        assert!(!launcher_authorized(
+            &state,
+            &mut Registry(launch.as_str().into()),
+            launch.as_str()
+        ));
+    }
+
+    #[test]
+    fn stop_all_rebuild_resyncs_snapshot_and_invalidates_prior_cursor() {
+        let cat = Arc::new(catalog_for_ids(&[
+            "com.albox.app.launcher",
+            "com.albox.app.second",
+        ]));
+        let state: SharedState<FakeControl, FakeSpawn> = Arc::new(Mutex::new(
+            DispatcherState::new((*cat).clone(), FakeSpawn::default()),
+        ));
+        state.lock().unwrap().control = Some(FakeControl {
+            fail_mint: false,
+            fail_error: None,
+            calls: vec![],
+            ready: VecDeque::new(),
+            poll_count: None,
+            recorder: None,
+        });
+        let mut registry = registry(Ok("com.albox.app.launcher".into()));
+        start_launcher_state(
+            &mut state.lock().unwrap(),
+            &mut registry,
+            Duration::from_millis(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let mut dispatcher = Dispatcher::new(state.clone(), cat);
+        dispatcher
+            .launch(&AppId::parse(b"com.albox.app.second").unwrap())
+            .unwrap();
+        let before = state.lock().unwrap().snapshot();
+        assert_eq!(before["running"].as_array().unwrap().len(), 2);
+        let previous = Cursor {
+            epoch: before["cursor"]["epoch"].as_u64().unwrap(),
+            seq: before["cursor"]["seq"].as_u64().unwrap(),
+        };
+        start_launcher_state(
+            &mut state.lock().unwrap(),
+            &mut registry,
+            Duration::from_millis(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let after = state.lock().unwrap().snapshot();
+        assert_eq!(after["running"], json!(["com.albox.app.launcher"]));
+        assert_ne!(after["cursor"]["epoch"], before["cursor"]["epoch"]);
+        let guard = state.lock().unwrap();
+        assert!(guard.events.since(previous).is_err());
+        assert_eq!(
+            guard
+                .spawn
+                .calls
+                .iter()
+                .filter(|s| s.as_str() == "stop_all")
+                .count(),
+            2
+        );
+        assert_eq!(
+            guard
+                .spawn
+                .calls
+                .iter()
+                .filter(|s| s.as_str() == "spawn:com.albox.app.launcher")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn event_replay_gap_and_epoch_reset() {
+        let mut state: DispatcherState<FakeControl, FakeSpawn> =
+            DispatcherState::new(catalog(), FakeSpawn::default());
+        let head = state.events.head();
+        let mut cursor = head;
+        for i in 0..130 {
+            let event = state
+                .events
+                .push(json!({"type":"started","id":"com.albox.app.launcher","pid":i}));
+            if i < 2 {
+                cursor.apply(&event).unwrap();
+            }
+        }
+        assert_eq!(state.events.since(head).unwrap_err().seq, 130);
+        let replay = state.events.since(cursor).unwrap();
+        assert_eq!(replay.len(), 128);
+        for event in &replay {
+            cursor.apply(event).unwrap();
+        }
+        let offline = state
+            .events
+            .push(json!({"type":"exited","id":"com.albox.app.launcher","status":0}));
+        for event in state.events.since(cursor).unwrap() {
+            cursor.apply(&event).unwrap();
+        }
+        assert_eq!(cursor.seq, offline.seq);
+        state.events = EventLog::new(event_epoch(), 128);
+        assert!(state.events.since(cursor).is_err());
+    }
+
+    #[test]
+    fn broker_other_app_probe() {
+        let Ok(socket) = std::env::var("T857_BROKER_PROBE_SOCKET") else {
+            return;
+        };
+        use std::io::Read;
+        let mut go = [0];
+        std::io::stdin().read_exact(&mut go).unwrap();
+        let mut app = BusClient::connect(
+            Path::new(&socket),
+            "com.albox.app.second",
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        for (op, payload) in [
+            ("list", json!({})),
+            ("snapshot", json!({})),
+            ("launch", json!({"id":"com.albox.app.launcher"})),
+            ("stop", json!({"id":"com.albox.app.launcher"})),
+            ("activate", json!({"id":"com.albox.app.launcher"})),
+            ("subscribe", json!({"epoch":0,"seq":0})),
+        ] {
+            assert!(
+                matches!(app.request(DISPATCHER_ID,op,payload,Duration::from_secs(3)),
+                Err(IpcError::Remote {ref code,..}) if code == "permission_denied"),
+                "{op}"
+            );
+        }
+        println!("BROKER_AUTHENTICATED_OTHER_APP_DENIED PASS");
+    }
+
+    #[test]
+    fn launcher_dispatcher_only_broker_integration() {
+        use albox_ipc::{BusClient, Event};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fixture = broker_fixture(0);
+        let launcher = "com.albox.app.launcher";
+        let other = "com.albox.app.second";
+        let catalog = Arc::new(catalog_for_ids(&[launcher, other]));
+        let spawn = FakeSpawn {
+            pid_override: Some(std::process::id() as i32),
+            ..Default::default()
+        };
+        let state: SharedState<FakeControl, FakeSpawn> =
+            Arc::new(Mutex::new(DispatcherState::new((*catalog).clone(), spawn)));
+        state.lock().unwrap().control = Some(FakeControl {
+            fail_mint: false,
+            fail_error: None,
+            calls: vec![],
+            ready: VecDeque::new(),
+            poll_count: None,
+            recorder: None,
+        });
+        let bus = connect_bus(&fixture.socket, Duration::from_secs(1)).unwrap();
+        let closed = Arc::new(AtomicBool::new(false));
+        let server = {
+            let bus = bus.clone();
+            let catalog = catalog.clone();
+            let state = state.clone();
+            let closed = closed.clone();
+            std::thread::spawn(move || serve_bus(bus, Dispatcher::new(state, catalog), closed))
+        };
+        let registry_stop = Arc::new(AtomicBool::new(false));
+        let registry_value = Arc::new(Mutex::new(launcher.to_owned()));
+        let registry_thread = {
+            let socket = fixture.socket.clone();
+            let stop = registry_stop.clone();
+            let value = registry_value.clone();
+            std::thread::spawn(move || {
+                let mut peer = BusClient::connect(
+                    &socket,
+                    "com.albox.system.registry",
+                    Duration::from_secs(1),
+                )
+                .unwrap();
+                while !stop.load(Ordering::SeqCst) {
+                    match peer.recv(Duration::from_millis(80)) {
+                        Ok(req) if req.op == "get" => {
+                            assert_eq!(req.payload, json!({"key":"system.boot.launcher_app_id"}));
+                            peer.reply(&req, json!({"value":*value.lock().unwrap()}))
+                                .unwrap();
+                        }
+                        Err(IpcError::Timeout) => (),
+                        Err(_) => break,
+                        _ => (),
+                    }
+                }
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        {
+            let mut s = state.lock().unwrap();
+            start_launcher_state(
+                &mut s,
+                &mut IpcRegistry::new(bus.clone()),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        }
+        let mut app =
+            BusClient::connect(&fixture.socket, launcher, Duration::from_secs(2)).unwrap();
+        assert!(BusClient::connect(&fixture.socket, other, Duration::from_secs(2)).is_err());
+        let timeout = Duration::from_secs(2);
+        assert!(
+            app.request(DISPATCHER_ID, "list", json!({}), timeout)
+                .unwrap()
+                .payload["apps"]
+                .as_array()
+                .unwrap()
+                .len()
+                == 2
+        );
+
+        assert!(app
+            .request(DISPATCHER_ID, "stop", json!({"id":launcher}), timeout)
+            .is_err());
+        let snapshot = app
+            .request(DISPATCHER_ID, "snapshot", json!({}), timeout)
+            .unwrap()
+            .payload;
+        let mut cursor = Cursor {
+            epoch: snapshot["cursor"]["epoch"].as_u64().unwrap(),
+            seq: snapshot["cursor"]["seq"].as_u64().unwrap(),
+        };
+        assert_eq!(snapshot["running"], json!([launcher]));
+        app.request(
+            DISPATCHER_ID,
+            "subscribe",
+            json!({"epoch":cursor.epoch,"seq":cursor.seq}),
+            timeout,
+        )
+        .unwrap();
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut probe = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime::tests::broker_other_app_probe",
+                "--nocapture",
+            ])
+            .env("T857_BROKER_PROBE_SOCKET", &fixture.socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        state.lock().unwrap().spawn.pid_override = Some(probe.id() as i32);
+        app.request(DISPATCHER_ID, "launch", json!({"id":other}), timeout)
+            .unwrap();
+        let started: Event = serde_json::from_value(app.recv(timeout).unwrap().payload).unwrap();
+        cursor.apply(&started).unwrap();
+        assert_eq!(started.data["type"], "started");
+        assert_eq!(started.data["id"], other);
+        // Both identities are broker-verified; a private registry swap grants
+        // neither the old launcher nor the already-running ordinary app rights.
+        *registry_value.lock().unwrap() = other.into();
+        assert!(
+            matches!(app.request(DISPATCHER_ID,"list",json!({}),timeout),
+            Err(IpcError::Remote {ref code,..}) if code == "permission_denied")
+        );
+        probe.stdin.take().unwrap().write_all(&[1]).unwrap();
+        let proof = probe.wait_with_output().unwrap();
+        assert!(
+            proof.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&proof.stdout),
+            String::from_utf8_lossy(&proof.stderr)
+        );
+        assert!(String::from_utf8_lossy(&proof.stdout)
+            .contains("BROKER_AUTHENTICATED_OTHER_APP_DENIED PASS"));
+        *registry_value.lock().unwrap() = launcher.into();
+        // Swap revoked the old subscription; resume from the last applied cursor.
+        app.request(
+            DISPATCHER_ID,
+            "subscribe",
+            json!({"epoch":cursor.epoch,"seq":cursor.seq}),
+            timeout,
+        )
+        .unwrap();
+        app.request(DISPATCHER_ID, "activate", json!({"id":other}), timeout)
+            .unwrap();
+        app.request(DISPATCHER_ID, "stop", json!({"id":other}), timeout)
+            .unwrap();
+        let stopped: Event = serde_json::from_value(app.recv(timeout).unwrap().payload).unwrap();
+        cursor.apply(&stopped).unwrap();
+        assert_eq!(stopped.data["type"], "stopped");
+        assert_eq!(stopped.data["id"], other);
+        drop(app);
+        {
+            let mut s = state.lock().unwrap();
+            s.spawn.exited.push_back(Exited {
+                id: AppId::parse(other.as_bytes()).unwrap(),
+                pid: 999,
+                status: 1,
+            });
+            s.slots.push(AppId::parse(other.as_bytes()).unwrap());
+            s.slot_pids
+                .insert(AppId::parse(other.as_bytes()).unwrap(), 999);
+            process_exited(&mut s, &mut |_| {}).unwrap();
+        }
+        let mut reconnected =
+            BusClient::connect(&fixture.socket, launcher, Duration::from_secs(2)).unwrap();
+        reconnected
+            .request(
+                DISPATCHER_ID,
+                "subscribe",
+                json!({"epoch":cursor.epoch,"seq":cursor.seq}),
+                timeout,
+            )
+            .unwrap();
+        let offline: Event =
+            serde_json::from_value(reconnected.recv(timeout).unwrap().payload).unwrap();
+        cursor.apply(&offline).unwrap();
+        assert_eq!(offline.data["type"], "exited");
+        assert_eq!(offline.data["id"], other);
+        state.lock().unwrap().spawn.exited.push_back(Exited {
+            id: AppId::parse(launcher.as_bytes()).unwrap(),
+            pid: std::process::id() as i32,
+            status: 0,
+        });
+        process_exited(&mut state.lock().unwrap(), &mut |_| {}).unwrap();
+        assert!(state
+            .lock()
+            .unwrap()
+            .events
+            .since(cursor)
+            .unwrap()
+            .iter()
+            .any(|e| e.data["type"] == "exited"));
+        registry_stop.store(true, Ordering::SeqCst);
+        closed.store(true, Ordering::SeqCst);
+        registry_thread.join().unwrap();
+        server.join().unwrap().unwrap();
+        println!("LAUNCHER_DISPATCHER_ONLY PASS");
     }
 
     #[test]
