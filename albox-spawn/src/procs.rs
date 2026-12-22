@@ -9,6 +9,31 @@ pub const STOP_GRACE: Duration = Duration::from_secs(2);
 pub const KILL_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(20);
 
+/// Debug sink name: `/run/albox-debug/spawn.log`, written only when it exists.
+pub const DEBUG_LOG: &str = "spawn";
+
+/// Fields of a `SPAWN_START` debug line; `pid` is `-` when the start failed.
+pub fn start_fields<'a>(
+    id: &'a str,
+    pid: Option<i32>,
+    result: &'a str,
+) -> impl FnOnce(&mut String) + 'a {
+    move |line| {
+        let pid = pid.map_or_else(|| "-".to_owned(), |p| p.to_string());
+        line.push_str(&format!(" id={id} pid={pid} result={result}"));
+    }
+}
+
+/// Fields of a `SPAWN_STOP` debug line; `id` is `*` for stop-all.
+pub fn stop_fields<'a>(id: &'a str, result: &'a str) -> impl FnOnce(&mut String) + 'a {
+    move |line| line.push_str(&format!(" id={id} result={result}"))
+}
+
+/// Fields of a `SPAWN_EXIT` debug line.
+pub fn exit_fields(e: &Exited) -> impl FnOnce(&mut String) + '_ {
+    move |line| line.push_str(&format!(" id={} pid={} status={}", e.id, e.pid, e.status))
+}
+
 /// The few process operations the table needs.
 pub trait Os {
     /// Signal the whole process group `pgid` (the app is its own group leader).
@@ -113,11 +138,13 @@ impl Procs {
             }
             match os.try_reap(s.pid) {
                 Some(status) => {
-                    out.push(Exited {
+                    let exited = Exited {
                         id: s.id.clone(),
                         pid: s.pid,
                         status,
-                    });
+                    };
+                    albox_ipc::debuglog::debug_line(DEBUG_LOG, "SPAWN_EXIT", exit_fields(&exited));
+                    out.push(exited);
                     false
                 }
                 None => true,
@@ -522,5 +549,72 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(dead, "sleeper outlived its leader");
+    }
+
+    /// Private 0700 dir with a 0600 `{name}.log`, owned by the test uid.
+    fn debug_dir(tag: &str, precreate: bool) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "dbg-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if precreate {
+            let f = dir.join(format!("{tag}.log"));
+            std::fs::write(&f, b"").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn debug_lines_are_ordered_start_stop_exit() {
+        use albox_ipc::debuglog::debug_line_for_uid;
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let dir = debug_dir("spawn", true);
+        let e = Exited {
+            id: "a".into(),
+            pid: 7,
+            status: 143,
+        };
+        debug_line_for_uid(
+            &dir,
+            uid,
+            uid,
+            "spawn",
+            "SPAWN_START",
+            start_fields("a", Some(7), "ok"),
+        );
+        debug_line_for_uid(
+            &dir,
+            uid,
+            uid,
+            "spawn",
+            "SPAWN_STOP",
+            stop_fields("a", "ok"),
+        );
+        debug_line_for_uid(&dir, uid, uid, "spawn", "SPAWN_EXIT", exit_fields(&e));
+        let text = std::fs::read_to_string(dir.join("spawn.log")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(lines[0].starts_with("SPAWN_START id=a pid=7 result=ok t_ms="));
+        assert!(lines[1].starts_with("SPAWN_STOP id=a result=ok t_ms="));
+        assert!(lines[2].starts_with("SPAWN_EXIT id=a pid=7 status=143 t_ms="));
+    }
+
+    #[test]
+    fn debug_closure_not_called_when_file_absent() {
+        use albox_ipc::debuglog::debug_line_for_uid;
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let dir = debug_dir("spawn", false);
+        let mut called = false;
+        debug_line_for_uid(&dir, uid, uid, "spawn", "SPAWN_START", |_| called = true);
+        assert!(!called);
+        assert!(!dir.join("spawn.log").exists());
     }
 }

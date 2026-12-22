@@ -896,6 +896,7 @@ fn process_exited<C: ControlPeer, S: SpawnPeer, L: FnMut(&str)>(
         }
     };
     for event in events {
+        albox_ipc::debuglog::debug_line(DEBUG_LOG, "DISPATCHER_APP_EXIT", app_exit_fields(&event));
         if state
             .pids
             .lock()
@@ -1155,6 +1156,36 @@ fn enqueue_worker(tx: &mpsc::SyncSender<Message>, req: &Message) -> Result<(), W
     })
 }
 
+/// Debug sink name: `/run/albox-debug/dispatcher.log`, written only when it exists.
+const DEBUG_LOG: &str = "dispatcher";
+
+/// Fields of a `DISPATCHER_OP` debug line; runs only when a line is written.
+fn op_fields<'a>(
+    op: &'a str,
+    id: &'a str,
+    stage: &'a str,
+    result: &'a str,
+    ms_since_received: u128,
+) -> impl FnOnce(&mut String) + 'a {
+    move |line| {
+        line.push_str(&format!(
+            " op={op} id={id} stage={stage} result={result} ms_since_received={ms_since_received}"
+        ));
+    }
+}
+
+/// Fields of a `DISPATCHER_APP_EXIT` debug line.
+fn app_exit_fields(event: &Exited) -> impl FnOnce(&mut String) + '_ {
+    move |line| {
+        line.push_str(&format!(
+            " id={} pid={} status={}",
+            event.id.as_str(),
+            event.pid,
+            event.status
+        ));
+    }
+}
+
 fn request_log(message: &Message, ok: bool) -> Option<String> {
     let from = message.from.as_deref()?;
     if !matches!(message.op.as_str(), "launch" | "stop" | "activate") {
@@ -1207,6 +1238,7 @@ fn execute_worker_request<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
     subscriber: &mut Option<(String, Cursor)>,
     on_log: &mut impl FnMut(&str),
 ) -> Result<Value, String> {
+    let received = Instant::now();
     let from = req.from.as_deref().unwrap_or("");
     let parsed = crate::ipc::parse_request(&req);
     let app = from.starts_with("com.albox.app.");
@@ -1259,6 +1291,24 @@ fn execute_worker_request<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
     };
     if let Some(line) = request_log(&req, result.is_ok()) {
         on_log(&line);
+    }
+    if let Some(id) = reject_id(req) {
+        let outcome = match &result {
+            Ok(_) => "ok",
+            Err(e) if e == "permission_denied" => "denied",
+            Err(_) => "refused",
+        };
+        albox_ipc::debuglog::debug_line(
+            DEBUG_LOG,
+            "DISPATCHER_OP",
+            op_fields(
+                safe_op(&req.op),
+                id.as_str(),
+                "worker",
+                outcome,
+                received.elapsed().as_millis(),
+            ),
+        );
     }
     result
 }
@@ -4367,5 +4417,83 @@ mod tests {
             !live_launcher_hint_matches(&poisoned, "com.albox.app.launcher"),
             "poisoned live_launcher must fail closed"
         );
+    }
+
+    /// Private 0700 dir with a 0600 `{name}.log`, owned by the test uid.
+    fn debug_dir(tag: &str, precreate: bool) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "dbg-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if precreate {
+            let f = dir.join(format!("{tag}.log"));
+            std::fs::write(&f, b"").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn debug_op_lines_are_ordered_launch_then_stop() {
+        use albox_ipc::debuglog::debug_line_for_uid;
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let dir = debug_dir("dispatcher", true);
+        let id = "com.albox.app.second";
+        debug_line_for_uid(
+            &dir,
+            uid,
+            uid,
+            "dispatcher",
+            "DISPATCHER_OP",
+            op_fields("launch", id, "worker", "ok", 3),
+        );
+        debug_line_for_uid(
+            &dir,
+            uid,
+            uid,
+            "dispatcher",
+            "DISPATCHER_OP",
+            op_fields("stop", id, "worker", "refused", 12),
+        );
+        let exited = Exited {
+            id: AppId::parse(id.as_bytes()).unwrap(),
+            pid: 9,
+            status: 0,
+        };
+        debug_line_for_uid(
+            &dir,
+            uid,
+            uid,
+            "dispatcher",
+            "DISPATCHER_APP_EXIT",
+            app_exit_fields(&exited),
+        );
+        let text = std::fs::read_to_string(dir.join("dispatcher.log")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(lines[0].starts_with("DISPATCHER_OP op=launch id=com.albox.app.second stage=worker result=ok ms_since_received=3 t_ms="));
+        assert!(lines[1].starts_with("DISPATCHER_OP op=stop id=com.albox.app.second stage=worker result=refused ms_since_received=12 t_ms="));
+        assert!(lines[2]
+            .starts_with("DISPATCHER_APP_EXIT id=com.albox.app.second pid=9 status=0 t_ms="));
+    }
+
+    #[test]
+    fn debug_closure_not_called_when_file_absent() {
+        use albox_ipc::debuglog::debug_line_for_uid;
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let dir = debug_dir("dispatcher", false);
+        let mut called = false;
+        debug_line_for_uid(&dir, uid, uid, "dispatcher", "DISPATCHER_OP", |_| {
+            called = true
+        });
+        assert!(!called);
+        assert!(!dir.join("dispatcher.log").exists());
     }
 }

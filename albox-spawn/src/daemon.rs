@@ -3,7 +3,8 @@
 //! most one start is ever in flight.
 
 use crate::launch::{Launcher, StartError};
-use crate::procs::{Exited, Os, Procs, STOP_GRACE};
+use crate::procs::{start_fields, stop_fields, Exited, Os, Procs, DEBUG_LOG, STOP_GRACE};
+use albox_ipc::debuglog::debug_line;
 use albox_ipc::{Connection, Error, Message, Received};
 use serde_json::{json, Value};
 use spawn_core::AppId;
@@ -185,25 +186,56 @@ impl<O: Os, L: Launcher> Daemon<O, L> {
                         .procs
                         .terminate_id(&mut self.os, id.as_str(), &mut |e| send_exited(c, &e))
                     {
-                        Err(_) => c.reply_error(message.id, &op, "unknown_id", "app not tracked"),
+                        Err(_) => {
+                            debug_line(
+                                DEBUG_LOG,
+                                "SPAWN_STOP",
+                                stop_fields(id.as_str(), "unknown_id"),
+                            );
+                            c.reply_error(message.id, &op, "unknown_id", "app not tracked")
+                        }
                         Ok(Err(_)) => {
+                            debug_line(DEBUG_LOG, "SPAWN_STOP", stop_fields(id.as_str(), "stuck"));
                             c.reply_error(message.id, &op, "stuck", "a group did not die")
                         }
-                        Ok(Ok(())) => c.reply(message.id, &op, json!({}), None),
+                        Ok(Ok(())) => {
+                            debug_line(DEBUG_LOG, "SPAWN_STOP", stop_fields(id.as_str(), "ok"));
+                            c.reply(message.id, &op, json!({}), None)
+                        }
                     }
                 }
                 Ok(Request::StopAll) => match self.stop_all(c) {
-                    Ok(()) => c.reply(message.id, &op, json!({}), None),
-                    Err(()) => c.reply_error(message.id, &op, "stuck", "a group did not die"),
+                    Ok(()) => {
+                        debug_line(DEBUG_LOG, "SPAWN_STOP", stop_fields("*", "ok"));
+                        c.reply(message.id, &op, json!({}), None)
+                    }
+                    Err(()) => {
+                        debug_line(DEBUG_LOG, "SPAWN_STOP", stop_fields("*", "stuck"));
+                        c.reply_error(message.id, &op, "stuck", "a group did not die")
+                    }
                 },
                 Ok(Request::Spawn(id)) => match self.spawn(&id, fd) {
-                    Ok(pid) => c.reply(
-                        message.id,
-                        &op,
-                        json!({ "id": id.as_str(), "pid": pid }),
-                        None,
-                    ),
-                    Err(e) => c.reply_error(message.id, &op, e.code, "start refused"),
+                    Ok(pid) => {
+                        debug_line(
+                            DEBUG_LOG,
+                            "SPAWN_START",
+                            start_fields(id.as_str(), Some(pid), "ok"),
+                        );
+                        c.reply(
+                            message.id,
+                            &op,
+                            json!({ "id": id.as_str(), "pid": pid }),
+                            None,
+                        )
+                    }
+                    Err(e) => {
+                        debug_line(
+                            DEBUG_LOG,
+                            "SPAWN_START",
+                            start_fields(id.as_str(), None, e.code),
+                        );
+                        c.reply_error(message.id, &op, e.code, "start refused")
+                    }
                 },
             }
         };
