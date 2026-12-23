@@ -613,6 +613,14 @@ impl<C: ControlPeer, S: SpawnPeer> AppControl for Dispatcher<C, S> {
     fn launch(&mut self, id: &AppId) -> Result<Value, String> {
         let mut state = self.state.lock().map_err(|_| "dispatcher state poisoned")?;
         if state.slots.contains(id) {
+            // The launcher is always there and cannot be activated.
+            if state.launcher.as_ref().map(|l| &l.id) != Some(id) {
+                state
+                    .control
+                    .as_mut()
+                    .ok_or("control_disconnected")?
+                    .activate_app(id.as_str())?;
+            }
             return Ok(json!({"id":id.as_str()}));
         }
         let fd = state
@@ -628,6 +636,17 @@ impl<C: ControlPeer, S: SpawnPeer> AppControl for Dispatcher<C, S> {
         state
             .events
             .push(json!({"type":"started","id":id.as_str(),"pid":pid}));
+        // The app did start, so a refusal here is not a failed launch.
+        if let Some(Err(error)) = state
+            .control
+            .as_mut()
+            .map(|control| control.activate_app(id.as_str()))
+        {
+            eprintln!(
+                "DISPATCHER_ACTIVATE_FAILED id={} error={error}",
+                id.as_str()
+            );
+        }
         Ok(json!({"id":id.as_str()}))
     }
     fn stop(&mut self, id: &AppId) -> Result<Value, String> {
@@ -3168,6 +3187,54 @@ mod tests {
         state.lock().unwrap().spawn.fail_stop = false;
         run(&stop, &mut dispatcher, &mut lines).unwrap();
         assert_eq!(lines.last().unwrap(),"DISPATCHER_REQUEST from=com.albox.app.launcher op=stop id=com.albox.app.second result=ok");
+    }
+
+    #[test]
+    fn launch_brings_the_app_to_the_front() {
+        let (catalog, state) = dispatcher_state(FakeSpawn::default());
+        start_launcher_state(
+            &mut state.lock().unwrap(),
+            &mut registry(Ok("com.albox.app.launcher".into())),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let mut d = Dispatcher::new(state.clone(), catalog);
+        let app = AppId::parse(b"com.albox.app.second").unwrap();
+        let launcher = AppId::parse(b"com.albox.app.launcher").unwrap();
+        let calls = || {
+            state
+                .lock()
+                .unwrap()
+                .control
+                .as_ref()
+                .unwrap()
+                .calls
+                .clone()
+        };
+        let front = "activate:com.albox.app.second";
+
+        d.launch(&app).unwrap();
+        assert_eq!(calls().last().unwrap(), front);
+
+        let before = calls().len();
+        let head = state.lock().unwrap().events.head();
+        d.launch(&app).unwrap();
+        assert_eq!(calls()[before..], [front], "already running");
+        assert_eq!(state.lock().unwrap().events.head(), head);
+
+        let before = calls().len();
+        d.launch(&launcher).unwrap();
+        assert_eq!(calls().len(), before, "the launcher is never activated");
+
+        state.lock().unwrap().control.as_mut().unwrap().fail_error = Some("activate".into());
+        assert_eq!(d.launch(&app), Err("activate_failed".into()));
+        d.stop(&app).unwrap();
+        d.launch(&app).unwrap();
+        assert!(state.lock().unwrap().slots.contains(&app));
+
+        state.lock().unwrap().control = None;
+        assert_eq!(d.launch(&app), Err("control_disconnected".into()));
     }
 
     #[test]
