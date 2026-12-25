@@ -3,7 +3,7 @@ use crate::ipc::AppControl;
 use crate::{Catalog, CatalogError};
 use albox_ipc::broker::DISPATCHER_ID;
 use albox_ipc::{
-    recv_message, send_message, BusClient, Client, Connection, Cursor, Deadline, Error as IpcError,
+    recv_message, send_message, BusClient, Connection, Cursor, Deadline, Error as IpcError,
     EventLog, Kind, Message, Received, MAX_REPLY_LEN, MAX_REQUEST_LEN,
 };
 use serde_json::{json, Value};
@@ -71,75 +71,149 @@ pub trait SpawnPeer {
     }
 }
 
+/// The compositor control connection.
+///
+/// A request that timed out leaves its reply on the way. Such a late reply is
+/// dropped when it arrives, so it cannot be taken for a protocol error, which
+/// would end the connection and restart the launcher with every app.
 pub struct IpcControl {
-    client: Client,
+    conn: Connection,
+    next_id: u64,
+    /// The last request that was sent, while its reply is still missing.
+    unanswered: Option<u64>,
+    /// A ready event that came while a reply was awaited.
+    ready: Option<u64>,
 }
 impl IpcControl {
     pub fn connect(path: &Path) -> Result<Self, String> {
-        Client::connect(path, IO_TIMEOUT)
-            .map(|client| Self { client })
-            .map_err(|e| e.to_string())
+        let stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
+        Ok(Self {
+            conn: Connection::new(stream, IO_TIMEOUT).map_err(|e| e.to_string())?,
+            next_id: 1,
+            unanswered: None,
+            ready: None,
+        })
     }
 }
 impl ControlPeer for IpcControl {
     fn ready(&mut self) -> Result<u64, String> {
-        self.read_ready()
+        self.wait_ready(IO_TIMEOUT)?
+            .ok_or_else(|| IpcError::Timeout.to_string())
     }
     fn poll_ready(&mut self) -> Result<Option<u64>, String> {
-        self.client.timeout = POLL_TIMEOUT;
-        let result = self.read_ready();
-        self.client.timeout = IO_TIMEOUT;
-        match result {
-            Ok(epoch) => Ok(Some(epoch)),
-            Err(e) if e == IpcError::Timeout.to_string() => Ok(None),
-            Err(e) => Err(e),
-        }
+        self.wait_ready(POLL_TIMEOUT)
     }
     fn mint_client(&mut self, label: &str, kind: &str) -> Result<OwnedFd, String> {
-        let received = self
-            .client
-            .request("mint_client", json!({"label":label,"kind":kind}))
-            .map_err(|e| e.to_string())?;
-        if received.message.kind != Kind::Reply {
-            return Err(error_code(&received.message));
-        }
-        received.fd.ok_or_else(|| "missing_client_fd".into())
+        self.request("mint_client", json!({"label":label,"kind":kind}))?
+            .fd
+            .ok_or_else(|| "missing_client_fd".into())
     }
     fn activate_app(&mut self, id: &str) -> Result<(), String> {
-        self.control_request("activate_app", json!({"label":id}))
+        self.request("activate_app", json!({"label":id})).map(drop)
     }
     fn show_error(&mut self, reason: &str) -> Result<(), String> {
-        self.control_request("show_error", json!({"reason":reason}))
+        self.request("show_error", json!({"reason":reason}))
+            .map(drop)
     }
     fn clear_error(&mut self) -> Result<(), String> {
-        self.control_request("clear_error", json!({}))
+        self.request("clear_error", json!({})).map(drop)
     }
 }
 impl IpcControl {
-    fn read_ready(&mut self) -> Result<u64, String> {
-        let event = self.client.recv_event().map_err(|e| e.to_string())?.message;
-        if event.op != "ready" || event.kind != Kind::Event {
-            return Err("control_not_ready".into());
+    fn wait_ready(&mut self, wait: Duration) -> Result<Option<u64>, String> {
+        let deadline = Instant::now() + wait;
+        while self.ready.is_none() && self.wait_readable(deadline)? {
+            if let Some(reply) = self.read_frame()? {
+                log_late_reply(&reply.message);
+            }
         }
-        event
-            .payload
-            .get("epoch")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| "bad_ready_epoch".into())
+        Ok(self.ready.take())
+    }
+    /// Send one request and wait for its reply. The compositor answers in
+    /// order, so replies still missing from earlier requests are read first.
+    fn request(&mut self, op: &str, payload: Value) -> Result<Received, String> {
+        let deadline = Instant::now() + IO_TIMEOUT;
+        while self.unanswered.is_some() {
+            let late = self.next_reply(deadline)?;
+            log_late_reply(&late.message);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        send_message(
+            self.conn.stream(),
+            Message::new(Kind::Request, id, op, payload),
+            MAX_REQUEST_LEN,
+            None,
+            Deadline::after(deadline.saturating_duration_since(Instant::now())),
+        )
+        .map_err(|e| e.to_string())?;
+        self.unanswered = Some(id);
+        let reply = self.next_reply(deadline)?;
+        if reply.message.kind != Kind::Reply {
+            return Err(error_code(&reply.message));
+        }
+        Ok(reply)
+    }
+    fn next_reply(&mut self, deadline: Instant) -> Result<Received, String> {
+        while self.wait_readable(deadline)? {
+            if let Some(reply) = self.read_frame()? {
+                return Ok(reply);
+            }
+        }
+        Err(IpcError::Timeout.to_string())
+    }
+    /// Wait for the start of a frame, so that a short wait never gives up in
+    /// the middle of one and loses the frame boundary.
+    fn wait_readable(&self, deadline: Instant) -> Result<bool, String> {
+        let mut pollfd = libc::pollfd {
+            fd: self.conn.stream().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let ms = left.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+            // SAFETY: poll receives one valid descriptor and initialized pollfd.
+            let result = unsafe { libc::poll(&mut pollfd, 1, ms) };
+            if result >= 0 {
+                return Ok(result > 0);
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error.to_string());
+            }
+        }
+    }
+    /// Read one frame. A ready event is kept in `self.ready`; the reply to the
+    /// unanswered request is returned. Anything else is a protocol error.
+    fn read_frame(&mut self) -> Result<Option<Received>, String> {
+        let received = recv_message(
+            self.conn.stream(),
+            MAX_REPLY_LEN,
+            Deadline::after(self.conn.timeout),
+        )
+        .map_err(|e| e.to_string())?;
+        let message = &received.message;
+        match message.kind {
+            Kind::Event if message.op == "ready" => {
+                let epoch = message.payload.get("epoch").and_then(Value::as_u64);
+                self.ready = Some(epoch.ok_or("bad_ready_epoch")?);
+                Ok(None)
+            }
+            Kind::Event => Err("control_not_ready".into()),
+            Kind::Reply | Kind::Error if self.unanswered == Some(message.id) => {
+                self.unanswered = None;
+                Ok(Some(received))
+            }
+            _ => Err("control_protocol_error".into()),
+        }
     }
 }
-impl IpcControl {
-    fn control_request(&mut self, op: &str, payload: Value) -> Result<(), String> {
-        let received = self
-            .client
-            .request(op, payload)
-            .map_err(|e| e.to_string())?;
-        if received.message.kind == Kind::Reply {
-            Ok(())
-        } else {
-            Err(error_code(&received.message))
-        }
-    }
+fn log_late_reply(message: &Message) {
+    eprintln!(
+        "DISPATCHER_CONTROL_LATE_REPLY op={} id={}",
+        message.op, message.id
+    );
 }
 
 pub type Bus = Arc<Mutex<BusClient>>;
@@ -347,6 +421,11 @@ impl SpawnPeer for IpcSpawn {
         }
         Ok(self.events.drain(..).collect())
     }
+}
+
+/// Peers report errors as text, so a timeout is known by its message.
+fn is_timeout(error: &str) -> bool {
+    error == IpcError::Timeout.to_string()
 }
 
 fn error_code(message: &Message) -> String {
@@ -745,6 +824,10 @@ impl LauncherFailureInfo {
             detail: Some(detail),
         }
     }
+    /// The compositor was too slow, which says nothing about the launcher.
+    fn control_timeout(&self) -> bool {
+        self.detail.as_deref().is_some_and(is_timeout)
+    }
     fn log_line(&self) -> String {
         match &self.detail {
             Some(detail) => format!(
@@ -753,6 +836,16 @@ impl LauncherFailureInfo {
             ),
             None => format!("DISPATCHER_LAUNCHER_FAILED reason={}", self.reason),
         }
+    }
+}
+
+/// Remove the error screen once the launcher runs. A slow compositor still
+/// handles the request later, so a timeout is no reason to give up a launcher
+/// that has started.
+fn clear_error<C: ControlPeer>(control: &mut C) -> Result<(), LauncherFailureInfo> {
+    match control.clear_error() {
+        Err(e) if !is_timeout(&e) => Err(LauncherFailureInfo::new("clear_error_failed")),
+        _ => Ok(()),
     }
 }
 
@@ -804,9 +897,8 @@ fn start_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
     state
         .control
         .as_mut()
-        .ok_or_else(|| LauncherFailureInfo::new("control_disconnected"))?
-        .clear_error()
-        .map_err(|_| LauncherFailureInfo::new("clear_error_failed"))?;
+        .ok_or_else(|| LauncherFailureInfo::new("control_disconnected"))
+        .and_then(clear_error)?;
     state.slots.push(id.clone());
     state.slot_pids.insert(id.clone(), pid);
     record_pid(state, &id, pid);
@@ -855,13 +947,11 @@ fn restart_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
     if started.elapsed() > spawn_timeout {
         return Err(LauncherFailureInfo::new("spawn_timeout"));
     }
-    let control = state
+    state
         .control
         .as_mut()
-        .ok_or_else(|| LauncherFailureInfo::new("control_disconnected"))?;
-    control
-        .clear_error()
-        .map_err(|_| LauncherFailureInfo::new("clear_error_failed"))?;
+        .ok_or_else(|| LauncherFailureInfo::new("control_disconnected"))
+        .and_then(clear_error)?;
     state.slots.push(id.clone());
     state.slot_pids.insert(id.clone(), pid);
     record_pid(state, &id, pid);
@@ -994,6 +1084,10 @@ where
     state.restart_at = None;
     if let Err(failure) = restart_launcher_state(state, registry, registry_budget, spawn_timeout) {
         on_log(&failure.log_line());
+        if failure.control_timeout() {
+            state.restart_at = Some(Instant::now() + LAUNCHER_BACKOFF[0]);
+            return true;
+        }
         if let Some(control) = state.control.as_mut() {
             let _ = control.show_error(&failure.reason);
         }
@@ -1083,6 +1177,10 @@ pub fn run_until<C, S, R, F, Stop, Log>(
                     start_launcher_state(&mut guard, registry, registry_budget, spawn_timeout)
                 {
                     on_log(&failure.log_line());
+                    // No app runs yet, so start over on a new connection.
+                    if failure.control_timeout() {
+                        break;
+                    }
                     if let Some(control) = guard.control.as_mut() {
                         let _ = control.show_error(&failure.reason);
                     }
@@ -1771,6 +1869,9 @@ mod tests {
             if self.fail_mint {
                 return Err("failed".into());
             }
+            if self.fail_error.as_deref() == Some("mint_timeout") {
+                return Err(IpcError::Timeout.to_string());
+            }
             let (fd, _peer) = UnixStream::pair().unwrap();
             Ok(fd.into())
         }
@@ -1794,6 +1895,9 @@ mod tests {
         }
         fn clear_error(&mut self) -> Result<(), String> {
             self.calls.push("clear_error".into());
+            if self.fail_error.as_deref() == Some("clear_error_timeout") {
+                return Err(IpcError::Timeout.to_string());
+            }
             Ok(())
         }
     }
@@ -2786,6 +2890,246 @@ mod tests {
         drop(fd);
         server_thread.join().unwrap();
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// A compositor that answers the first `slow_op` only after `delay`.
+    /// Returns every request as `<connection>:<op>`.
+    fn slow_compositor(
+        path: &Path,
+        slow_op: &'static str,
+        delay: Duration,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        use albox_ipc::Server;
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::Ordering;
+        let _ = std::fs::remove_file(path);
+        let listener = UnixListener::bind(path).unwrap();
+        let server = Server::from_listener(listener, Duration::from_secs(1));
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut connections = 0;
+            let mut slow = Some(slow_op);
+            while !stop.load(Ordering::SeqCst) {
+                let Ok(conn) = server.accept(Duration::from_millis(50)) else {
+                    continue;
+                };
+                connections += 1;
+                conn.send_event("ready", json!({"epoch":1})).unwrap();
+                while !stop.load(Ordering::SeqCst) {
+                    let req = match conn.receive() {
+                        Ok(req) => req.message,
+                        Err(IpcError::Timeout) => continue,
+                        Err(_) => break,
+                    };
+                    seen.push(format!("{connections}:{}", req.op));
+                    if slow == Some(req.op.as_str()) {
+                        slow = None;
+                        std::thread::sleep(delay);
+                    }
+                    let (ours, _theirs) = UnixStream::pair().unwrap();
+                    let fd = (req.op == "mint_client").then(|| ours.as_fd());
+                    let _ = conn.reply(req.id, &req.op, json!({}), fd);
+                }
+            }
+            seen
+        })
+    }
+
+    #[test]
+    fn late_activate_reply_keeps_launcher_and_apps() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let path =
+            std::env::temp_dir().join(format!("dispatcher-late-{}.sock", std::process::id()));
+        let compositor_stop = Arc::new(AtomicBool::new(false));
+        let compositor = slow_compositor(
+            &path,
+            "activate_app",
+            Duration::from_secs(3),
+            compositor_stop.clone(),
+        );
+        let catalog = catalog_for_ids(&["com.albox.app.launcher", "com.albox.app.other"]);
+        let state = Arc::new(Mutex::new(DispatcherState::new(
+            catalog.clone(),
+            FakeSpawn::default(),
+        )));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (run_state, run_stop, run_path) = (state.clone(), stop.clone(), path.clone());
+        let runner = std::thread::spawn(move || {
+            run_until(
+                &run_state,
+                || IpcControl::connect(&run_path),
+                &mut registry(Ok("com.albox.app.launcher".into())),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                || run_stop.load(Ordering::SeqCst),
+                |_| {},
+            )
+        });
+        let wait = Instant::now() + Duration::from_secs(5);
+        while state.lock().unwrap().launcher.is_none() {
+            assert!(Instant::now() < wait, "launcher did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let other = AppId::parse(b"com.albox.app.other").unwrap();
+        let mut dispatcher = Dispatcher::new(state.clone(), Arc::new(catalog));
+        dispatcher.launch(&other).unwrap();
+        // The launch gave up after IO_TIMEOUT; let the reply come in late.
+        std::thread::sleep(Duration::from_millis(1500));
+        let next = dispatcher.activate(&other);
+        let (calls, slots) = {
+            let s = state.lock().unwrap();
+            (s.spawn.calls.clone(), s.slots.clone())
+        };
+        stop.store(true, Ordering::SeqCst);
+        runner.join().unwrap();
+        compositor_stop.store(true, Ordering::SeqCst);
+        let seen = compositor.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+
+        assert_eq!(
+            calls,
+            [
+                "stop_all",
+                "spawn:com.albox.app.launcher",
+                "spawn:com.albox.app.other"
+            ]
+        );
+        assert_eq!(slots.len(), 2);
+        next.unwrap();
+        assert_eq!(
+            seen,
+            [
+                "1:mint_client",
+                "1:clear_error",
+                "1:mint_client",
+                "1:activate_app",
+                "1:activate_app"
+            ]
+        );
+    }
+
+    #[test]
+    fn request_waits_out_the_late_reply_of_an_earlier_one() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let path =
+            std::env::temp_dir().join(format!("dispatcher-late-mint-{}.sock", std::process::id()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let compositor = slow_compositor(
+            &path,
+            "mint_client",
+            IO_TIMEOUT + Duration::from_millis(500),
+            stop.clone(),
+        );
+        let mut ctl = IpcControl::connect(&path).unwrap();
+        ctl.ready().unwrap();
+        assert!(is_timeout(&ctl.mint_client("a", "app").unwrap_err()));
+        ctl.mint_client("a", "app").unwrap();
+        assert_eq!(ctl.poll_ready().unwrap(), None);
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(
+            compositor.join().unwrap(),
+            ["1:mint_client", "1:mint_client"]
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    fn timing_out_control(what: &str) -> FakeControl {
+        FakeControl {
+            fail_mint: false,
+            fail_error: Some(what.into()),
+            calls: vec![],
+            ready: VecDeque::new(),
+            poll_count: None,
+            recorder: None,
+        }
+    }
+
+    #[test]
+    fn slow_clear_error_keeps_the_started_launcher() {
+        for restart in [false, true] {
+            let mut state = DispatcherState::new(catalog(), FakeSpawn::default());
+            state.control = Some(timing_out_control("clear_error_timeout"));
+            let mut reg = registry(Ok("com.albox.app.launcher".into()));
+            let start = if restart {
+                restart_launcher_state
+            } else {
+                start_launcher_state
+            };
+            start(
+                &mut state,
+                &mut reg,
+                Duration::from_millis(1),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            assert!(state.launcher.is_some());
+            assert_eq!(state.slots.len(), 1);
+        }
+    }
+
+    #[test]
+    fn slow_mint_on_restart_is_retried_without_counting_as_a_crash() {
+        let mut state = DispatcherState::new(catalog(), FakeSpawn::default());
+        state.control = Some(timing_out_control("mint_timeout"));
+        let mut reg = registry(Ok("com.albox.app.launcher".into()));
+        for _ in 0..LAUNCHER_CRASH_LIMIT + 1 {
+            state.restart_at = Some(Instant::now());
+            assert!(try_scheduled_restart(
+                &mut state,
+                &mut reg,
+                Duration::from_millis(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                |_| {},
+            ));
+            assert!(state.restart_at.is_some());
+        }
+        assert!(state.supervisor.enabled());
+        state.control.as_mut().unwrap().fail_error = None;
+        state.restart_at = Some(Instant::now());
+        try_scheduled_restart(
+            &mut state,
+            &mut reg,
+            Duration::from_millis(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            |_| {},
+        );
+        assert!(state.launcher.is_some());
+    }
+
+    #[test]
+    fn slow_mint_on_start_connects_again() {
+        let state = Arc::new(Mutex::new(DispatcherState::new(
+            catalog(),
+            FakeSpawn::default(),
+        )));
+        let connects = std::cell::Cell::new(0);
+        run_until(
+            &state,
+            || {
+                connects.set(connects.get() + 1);
+                Ok(timing_out_control(if connects.get() == 1 {
+                    "mint_timeout"
+                } else {
+                    ""
+                }))
+            },
+            &mut registry(Ok("com.albox.app.launcher".into())),
+            Duration::from_millis(1),
+            Duration::from_secs(1),
+            || state.lock().unwrap().launcher.is_some(),
+            |_| {},
+        );
+        assert_eq!(connects.get(), 2);
+        assert!(state
+            .lock()
+            .unwrap()
+            .spawn
+            .calls
+            .contains(&"spawn:com.albox.app.launcher".to_string()));
     }
 
     struct BrokerFixture {
