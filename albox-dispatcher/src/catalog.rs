@@ -23,7 +23,7 @@ pub enum CatalogError {
 }
 
 /// Immutable snapshot of valid manifests, keyed by app id.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Catalog {
     apps: BTreeMap<String, AppManifest>,
 }
@@ -175,14 +175,20 @@ fn validate_manifest(
     Ok(())
 }
 
+/// Reverse domain name ids, such as `org.example.player`. Under `com.albox.`
+/// only `com.albox.app.<name>`, the apps of the image, is an app.
 fn valid_app_id(id: &str) -> bool {
+    let label = |label: &str| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
     id.len() <= 64
-        && id.strip_prefix("com.albox.app.").is_some_and(|tail| {
-            !tail.is_empty()
-                && tail
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
+        && match id.strip_prefix("com.albox.") {
+            Some(rest) => rest.strip_prefix("app.").is_some_and(label),
+            None => id.contains('.') && id.split('.').all(label),
+        }
 }
 
 #[cfg(test)]
@@ -279,6 +285,11 @@ mod tests {
             "com.albox.app.",
             "com.albox.app.Demo",
             "com.albox.app.de_mo",
+            "com.albox.app.demo.more",
+            "com.albox.demo",
+            "org.example.",
+            "org..demo",
+            "org.example.Demo",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -322,6 +333,14 @@ mod tests {
             .is_some());
         fs::remove_dir_all(f.root).unwrap();
         println!("APP_ID_SCHEME PASS");
+    }
+
+    #[test]
+    fn vendor_ids_are_reverse_domain_names() {
+        for id in ["org.example.demo", "io.demo", "org.example.demo-2"] {
+            assert!(valid_app_id(id), "{id}");
+        }
+        assert!(!valid_app_id(&format!("org.{}", "a".repeat(61))));
     }
 
     #[test]
