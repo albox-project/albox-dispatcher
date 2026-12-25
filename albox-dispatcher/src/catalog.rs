@@ -1,6 +1,9 @@
-//! Catalog of trusted app manifests under `/usr/apps`.
+//! Catalog of trusted app manifests under `/usr/apps` and `/opt/apps`.
 use serde::Deserialize;
-use spawn_core::{check_path_under, AppId, FileKind, PathError, PathStat, RealStat, APPS_ROOT};
+use spawn_core::{
+    check_path_under, AppId, FileKind, PathError, PathStat, RealStat, APPS_ROOT,
+    INSTALLED_APPS_ROOT,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -73,9 +76,21 @@ impl Catalog {
         Ok(Self { apps })
     }
 
-    /// Scan only the production app root.
+    /// Scan the production app roots: the image's apps, then the installed ones.
     pub fn system() -> Result<Self, CatalogError> {
-        Self::scan(Path::new(APPS_ROOT))
+        let mut catalog = Self::scan(Path::new(APPS_ROOT))?;
+        match Self::scan(Path::new(INSTALLED_APPS_ROOT)) {
+            Ok(installed) => catalog.add_installed(installed),
+            Err(error) => eprintln!("albox-dispatcher: no installed apps: {error:?}"),
+        }
+        Ok(catalog)
+    }
+
+    /// Add installed apps. An app of the image wins over one with the same id.
+    fn add_installed(&mut self, installed: Self) {
+        for (id, manifest) in installed.apps {
+            self.apps.entry(id).or_insert(manifest);
+        }
     }
 
     pub fn list(&self) -> impl Iterator<Item = &AppManifest> {
@@ -307,6 +322,26 @@ mod tests {
             .is_some());
         fs::remove_dir_all(f.root).unwrap();
         println!("APP_ID_SCHEME PASS");
+    }
+
+    #[test]
+    fn installed_apps_are_added_but_never_replace_image_apps() {
+        let manifest = |id: &str, name: &str| AppManifest {
+            id: id.into(),
+            name: name.into(),
+            icon: "x".into(),
+            command: "/x".into(),
+        };
+        let catalog = |apps: &[(&str, &str)]| Catalog {
+            apps: apps
+                .iter()
+                .map(|(id, name)| (id.to_string(), manifest(id, name)))
+                .collect(),
+        };
+        let mut image = catalog(&[("a", "image")]);
+        image.add_installed(catalog(&[("a", "installed"), ("b", "installed")]));
+        assert_eq!(image.find("a").unwrap().name, "image");
+        assert_eq!(image.find("b").unwrap().name, "installed");
     }
 
     #[test]

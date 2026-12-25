@@ -3,8 +3,10 @@ use crate::request::{AppId, RequestError};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Every app binary must live below this directory.
+/// Apps that are part of the image live below this directory.
 pub const APPS_ROOT: &str = "/usr/apps";
+/// Apps added by albox-install live below this directory.
+pub const INSTALLED_APPS_ROOT: &str = "/opt/apps";
 /// Refuse absurd tables before parsing.
 pub const MAX_TABLE_BYTES: usize = 64 * 1024;
 
@@ -21,7 +23,7 @@ pub enum LineError {
     MissingPath,
     BadId(RequestError),
     DuplicateId,
-    /// Not absolute, not under [`APPS_ROOT`], or contains `.`/`..`/empty parts.
+    /// Not absolute, not under the table's root, or contains `.`/`..`/empty parts.
     BadPath,
     /// Argument holds a control character (NUL, newline, ...).
     BadArg,
@@ -30,11 +32,14 @@ pub enum LineError {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Entry {
     pub id: AppId,
+    /// The apps directory of the table this entry comes from.
+    pub root: &'static str,
     pub path: PathBuf,
     pub args: Vec<String>,
 }
 
-/// Parsed `/etc/albox-dispatch/spawn.table`.
+/// Parsed `/etc/albox-dispatch/spawn.table`, or the table that albox-install
+/// writes for the apps in [`INSTALLED_APPS_ROOT`].
 ///
 /// Entries name executable binaries only, not scripts: execveat uses an
 /// `O_CLOEXEC` file descriptor, so a script's interpreter handoff fails with ENOENT.
@@ -48,7 +53,13 @@ pub struct Table {
 }
 
 impl Table {
+    /// Parse the image's table: every app is below [`APPS_ROOT`].
     pub fn parse(bytes: &[u8]) -> Result<Table, TableError> {
+        Self::parse_under(bytes, APPS_ROOT)
+    }
+
+    /// Parse a table whose apps are all below `root`.
+    pub fn parse_under(bytes: &[u8], root: &'static str) -> Result<Table, TableError> {
         if bytes.len() > MAX_TABLE_BYTES {
             return Err(TableError::TooLarge);
         }
@@ -58,7 +69,7 @@ impl Table {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let entry = parse_line(line).map_err(|e| TableError::Line(i + 1, e))?;
+            let entry = parse_line(line, root).map_err(|e| TableError::Line(i + 1, e))?;
             if entries
                 .insert(entry.id.as_str().to_owned(), entry)
                 .is_some()
@@ -82,14 +93,14 @@ impl Table {
     }
 }
 
-fn parse_line(line: &str) -> Result<Entry, LineError> {
+fn parse_line(line: &str, root: &'static str) -> Result<Entry, LineError> {
     let mut f = line.split('\t');
     let id = AppId::parse(f.next().unwrap_or("").as_bytes()).map_err(LineError::BadId)?;
     let path = f.next().ok_or(LineError::MissingPath)?;
     if path.chars().any(char::is_control) {
         return Err(LineError::BadPath);
     }
-    let path = lexical_apps_path(path).ok_or(LineError::BadPath)?;
+    let path = lexical_apps_path(path, root).ok_or(LineError::BadPath)?;
     let mut args = Vec::new();
     for a in f {
         if a.chars().any(char::is_control) {
@@ -97,14 +108,18 @@ fn parse_line(line: &str) -> Result<Entry, LineError> {
         }
         args.push(a.to_owned());
     }
-    Ok(Entry { id, path, args })
+    Ok(Entry {
+        id,
+        root,
+        path,
+        args,
+    })
 }
 
-/// Normal absolute path strictly below [`APPS_ROOT`].
-fn lexical_apps_path(s: &str) -> Option<PathBuf> {
+/// Normal absolute path strictly below `root`.
+fn lexical_apps_path(s: &str, root: &str) -> Option<PathBuf> {
     let p = Path::new(s);
-    (is_normal_abs(p) && p.starts_with(APPS_ROOT) && p != Path::new(APPS_ROOT))
-        .then(|| p.to_path_buf())
+    (is_normal_abs(p) && p.starts_with(root) && p != Path::new(root)).then(|| p.to_path_buf())
 }
 
 #[cfg(test)]
@@ -125,6 +140,16 @@ mod tests {
         let e = t.get(&id("fx")).unwrap();
         assert_eq!(e.path, Path::new("/usr/apps/fx/f"));
         assert_eq!(e.args, ["--a", "b c"]);
+    }
+
+    #[test]
+    fn a_table_accepts_only_its_own_root() {
+        let image: &[u8] = b"a\t/usr/apps/a/run\n";
+        let installed: &[u8] = b"a\t/opt/apps/a/run\n";
+        assert!(Table::parse(installed).is_err());
+        assert!(Table::parse_under(image, INSTALLED_APPS_ROOT).is_err());
+        let t = Table::parse_under(installed, INSTALLED_APPS_ROOT).unwrap();
+        assert_eq!(t.get(&id("a")).unwrap().root, INSTALLED_APPS_ROOT);
     }
 
     #[test]

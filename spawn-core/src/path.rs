@@ -91,7 +91,7 @@ pub fn check_path(path: &Path, fs: &dyn PathStat) -> Result<(), PathError> {
 }
 
 /// Check a path using the trusted-root ownership and mode rules under `root`.
-/// Production callers should use [`check_path`], which fixes the root to `/usr/apps`.
+/// Production callers pass one of the two fixed app roots.
 pub fn check_path_under(path: &Path, root: &Path, fs: &dyn PathStat) -> Result<(), PathError> {
     if !path.starts_with(root) || path == root {
         return Err(PathError::NotUnderApps);

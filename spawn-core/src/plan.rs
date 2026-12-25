@@ -1,6 +1,6 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::path::{check_path, PathError, PathStat};
+use crate::path::{check_path_under, PathError, PathStat};
 use crate::request::{AppId, RequestError};
 use crate::table::Table;
 use crate::target::{resolve_target, Target, TargetError};
@@ -37,7 +37,7 @@ pub fn prepare(
 ) -> Result<SpawnPlan, SpawnError> {
     let id: AppId = AppId::parse(payload).map_err(SpawnError::Request)?;
     let entry = table.get(&id).ok_or(SpawnError::UnknownId)?;
-    check_path(&entry.path, fs).map_err(SpawnError::Path)?;
+    check_path_under(&entry.path, Path::new(entry.root), fs).map_err(SpawnError::Path)?;
     let target = resolve_target(lookup).map_err(SpawnError::Target)?;
     Ok(SpawnPlan {
         path: entry.path.clone(),

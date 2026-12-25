@@ -2,7 +2,9 @@
 //! `fork` (spawn-core plan, argv/envp, ids); the child runs a fixed sequence
 //! of plain syscalls on pre-built data and never allocates.
 
-use spawn_core::{prepare, system_user, SpawnError, SpawnPlan, Table, WAYLAND_FD};
+use spawn_core::{
+    prepare, system_user, SpawnError, SpawnPlan, Table, APPS_ROOT, INSTALLED_APPS_ROOT, WAYLAND_FD,
+};
 use std::ffi::CString;
 use std::fs::File;
 use std::io::Read;
@@ -85,6 +87,9 @@ pub trait Launcher {
 
 pub struct RealLauncher {
     pub table: PathBuf,
+    /// Written by albox-install. It may be absent, and cannot replace an app of
+    /// `table`.
+    pub installed_table: PathBuf,
     /// The only uid that may own the table and the app binaries.
     pub owner_uid: u32,
     pub client_uid: u32,
@@ -94,6 +99,7 @@ impl Launcher for RealLauncher {
     fn start(&mut self, id: &spawn_core::AppId, wayland: OwnedFd) -> Result<i32, StartError> {
         let plan = prepare_plan(
             &self.table,
+            &self.installed_table,
             self.owner_uid,
             self.client_uid,
             id,
@@ -107,13 +113,19 @@ impl Launcher for RealLauncher {
 
 fn prepare_plan(
     table_path: &Path,
+    installed_path: &Path,
     owner_uid: u32,
     client_uid: u32,
     id: &spawn_core::AppId,
     fs: &dyn spawn_core::PathStat,
     lookup: impl FnOnce(&str) -> Option<(u32, u32)>,
 ) -> Result<SpawnPlan, StartError> {
-    let table = load_table(table_path, owner_uid).ok_or(err("table_unreadable"))?;
+    let mut table = load_table(table_path, APPS_ROOT, owner_uid).ok_or(err("table_unreadable"))?;
+    if table.get(id).is_none() {
+        if let Some(installed) = load_table(installed_path, INSTALLED_APPS_ROOT, owner_uid) {
+            table = installed;
+        }
+    }
     let plan = prepare(id.as_str().as_bytes(), &table, fs, lookup).map_err(|e| match e {
         SpawnError::Request(_) => err("bad_request"),
         SpawnError::UnknownId => err("unknown_id"),
@@ -130,7 +142,7 @@ fn prepare_plan(
 /// following a symlink, then `openat2` the file inside it with no symlinks.
 /// Owner and mode are checked on the directory and file objects held, not on
 /// a path that could change between check and read.
-fn load_table(path: &Path, owner: u32) -> Option<Table> {
+fn load_table(path: &Path, root: &'static str, owner: u32) -> Option<Table> {
     let dir_path = cstr(path.parent()?)?;
     let name = cstr(Path::new(path.file_name()?))?;
     // SAFETY: `dir_path` is NUL-terminated; the kernel only reads it.
@@ -166,7 +178,7 @@ fn load_table(path: &Path, owner: u32) -> Option<Table> {
         .take(spawn_core::MAX_TABLE_BYTES as u64 + 1)
         .read_to_end(&mut buf)
         .ok()?;
-    Table::parse(&buf).ok()
+    Table::parse_under(&buf, root).ok()
 }
 
 fn cstr(p: &Path) -> Option<CString> {
@@ -199,7 +211,7 @@ fn openat2(dir: RawFd, path: &CString, flags: i32, resolve: u64) -> Result<Owned
 
 /// Open the app binary refusing symlinks and magic links, then re-check the
 /// object we actually hold. Exec uses this fd, never the path. BENEATH from
-/// "/" confines nothing: the /usr/apps rule lives in spawn-core only.
+/// "/" confines nothing: the rule on app roots lives in spawn-core only.
 fn open_exe(path: &Path, owner: u32) -> Result<OwnedFd, &'static str> {
     let rel = path
         .strip_prefix("/")
@@ -538,46 +550,46 @@ mod tests {
         let d = dir("table");
         let t = d.join("spawn.table");
         put(&t, TABLE, 0o600);
-        assert_eq!(load_table(&t, me()).map(|t| t.len()), Some(1));
+        assert_eq!(load_table(&t, APPS_ROOT, me()).map(|t| t.len()), Some(1));
 
         // Wrong owner: object held is checked against `owner`.
-        assert!(load_table(&t, me() + 1).is_none());
+        assert!(load_table(&t, APPS_ROOT, me() + 1).is_none());
 
         // Group/world writable file.
         for m in [0o620, 0o602] {
             put(&t, TABLE, m);
-            assert!(load_table(&t, me()).is_none(), "mode {m:o}");
+            assert!(load_table(&t, APPS_ROOT, me()).is_none(), "mode {m:o}");
         }
         put(&t, TABLE, 0o600);
 
         // Oversize.
         let big = d.join("big.table");
         put(&big, &vec![b'#'; spawn_core::MAX_TABLE_BYTES + 1], 0o600);
-        assert!(load_table(&big, me()).is_none());
+        assert!(load_table(&big, APPS_ROOT, me()).is_none());
 
         // Symlinked file.
         let l = d.join("link.table");
         // Relative target, so only the symlink rule (not BENEATH) can refuse it.
         symlink("spawn.table", &l).unwrap();
-        assert!(load_table(&l, me()).is_none());
+        assert!(load_table(&l, APPS_ROOT, me()).is_none());
 
         // Directory instead of file.
         let sub = d.join("dir.table");
         std::fs::create_dir(&sub).unwrap();
-        assert!(load_table(&sub, me()).is_none());
+        assert!(load_table(&sub, APPS_ROOT, me()).is_none());
 
         // Symlinked parent directory.
         let dl = std::env::temp_dir().join(format!("albox-spawn-tl-{}", std::process::id()));
         let _ = std::fs::remove_file(&dl);
         symlink(&d, &dl).unwrap();
-        assert!(load_table(&dl.join("spawn.table"), me()).is_none());
+        assert!(load_table(&dl.join("spawn.table"), APPS_ROOT, me()).is_none());
         std::fs::remove_file(&dl).unwrap();
 
         // Group/world writable parent directory.
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(load_table(&t, me()).is_none());
+        assert!(load_table(&t, APPS_ROOT, me()).is_none());
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(load_table(&t, me()).is_some());
+        assert!(load_table(&t, APPS_ROOT, me()).is_some());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -617,7 +629,7 @@ mod tests {
     struct TestFs;
     impl spawn_core::PathStat for TestFs {
         fn lstat(&self, path: &Path) -> std::io::Result<spawn_core::FileMeta> {
-            let kind = if path == Path::new("/usr/apps/a/run") {
+            let kind = if path.ends_with("run") {
                 spawn_core::FileKind::File
             } else {
                 spawn_core::FileKind::Dir
@@ -635,19 +647,51 @@ mod tests {
         let d = dir("prepare-plan");
         let table_path = d.join("spawn.table");
         put(&table_path, TABLE, 0o600);
+        let none = d.join("none");
         let id = spawn_core::AppId::parse(b"a").unwrap();
         let me = me();
         assert_eq!(
-            prepare_plan(&table_path, me, me, &id, &TestFs, |_| Some((me, me + 1))),
+            prepare_plan(&table_path, &none, me, me, &id, &TestFs, |_| Some((
+                me,
+                me + 1
+            ))),
             Err(err("target_refused"))
         );
         assert!(
-            prepare_plan(&table_path, me, me + 1, &id, &TestFs, |_| Some((
+            prepare_plan(&table_path, &none, me, me + 1, &id, &TestFs, |_| Some((
                 me,
                 me + 1
             )))
             .is_ok()
         );
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn installed_apps_start_but_never_replace_image_apps() {
+        let d = dir("installed");
+        let image = d.join("spawn.table");
+        let installed = d.join("installed.table");
+        put(&image, TABLE, 0o600);
+        put(
+            &installed,
+            b"a\t/opt/apps/a/run\nb\t/opt/apps/b/run\n",
+            0o600,
+        );
+        let plan = |id: &[u8]| {
+            let id = spawn_core::AppId::parse(id).unwrap();
+            prepare_plan(&image, &installed, me(), me() + 1, &id, &TestFs, |_| {
+                Some((me() + 2, me() + 2))
+            })
+            .map(|plan| plan.path)
+        };
+        assert_eq!(plan(b"a"), Ok(PathBuf::from("/usr/apps/a/run")));
+        assert_eq!(plan(b"b"), Ok(PathBuf::from("/opt/apps/b/run")));
+        assert_eq!(plan(b"c"), Err(err("unknown_id")));
+
+        // A table that others can write is ignored.
+        put(&installed, b"b\t/opt/apps/b/run\n", 0o622);
+        assert_eq!(plan(b"b"), Err(err("unknown_id")));
         std::fs::remove_dir_all(d).unwrap();
     }
 

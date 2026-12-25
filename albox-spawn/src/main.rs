@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const DEFAULT_SOCKET: &str = "/run/albox-spawn/spawn.sock";
 const DEFAULT_TABLE: &str = "/etc/albox-dispatch/spawn.table";
+const DEFAULT_INSTALLED_TABLE: &str = "/mnt/data/albox-install/spawn.table";
 /// Account whose uid may talk to the helper.
 const CLIENT_USER: &str = "albox-sys";
 
@@ -47,6 +48,7 @@ extern "C" fn on_term(_: libc::c_int) {
 struct Args {
     socket: PathBuf,
     table: PathBuf,
+    installed_table: PathBuf,
     client_uid: Option<u32>,
 }
 
@@ -62,6 +64,7 @@ where
     let mut a = Args {
         socket: DEFAULT_SOCKET.into(),
         table: DEFAULT_TABLE.into(),
+        installed_table: DEFAULT_INSTALLED_TABLE.into(),
         client_uid: None,
     };
     let mut it = args.into_iter().map(Into::into);
@@ -70,6 +73,7 @@ where
         match k.as_str() {
             "--socket" => a.socket = v.into(),
             "--table" => a.table = v.into(),
+            "--installed-table" => a.installed_table = v.into(),
             "--client-uid" => a.client_uid = Some(v.parse().map_err(|_| "bad --client-uid")?),
             _ => return Err(format!("unknown option {k}")),
         }
@@ -154,6 +158,7 @@ fn run() -> Result<(), String> {
         procs::RealOs::new(),
         launch::RealLauncher {
             table: args.table,
+            installed_table: args.installed_table,
             owner_uid: 0,
             client_uid: uid,
         },
