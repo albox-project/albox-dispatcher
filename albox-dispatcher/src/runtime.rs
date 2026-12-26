@@ -1811,7 +1811,7 @@ mod tests {
             std::fs::write(
                 app.join("app.toml"),
                 format!(
-                    "id='{app_id}'\nname='Launcher'\nicon='i'\ncommand='{}'\n",
+                    "id='{app_id}'\nname='Launcher'\nicon='i'\ncommand=['{}']\n",
                     command.display()
                 ),
             )

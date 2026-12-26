@@ -14,7 +14,8 @@ pub struct AppManifest {
     pub id: String,
     pub name: String,
     pub icon: String,
-    pub command: PathBuf,
+    /// The program, a full path inside the app directory, and its arguments.
+    pub command: Vec<String>,
     /// The complete environment of the app, set by `albox-spawn`.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -167,11 +168,19 @@ fn validate_manifest(
     if manifest.name.trim().is_empty() || manifest.icon.trim().is_empty() {
         return Err("name and icon must not be empty".into());
     }
-    if !manifest.command.is_absolute() || !manifest.command.starts_with(dir) {
+    let program = manifest.command.first().ok_or("command is empty")?;
+    let program = Path::new(program);
+    if !program.is_absolute() || !program.starts_with(dir) {
         return Err("command must be absolute and inside app directory".into());
     }
-    check_path_under(&manifest.command, root, stat)
-        .map_err(|e| format!("unsafe command: {e:?}"))?;
+    if manifest
+        .command
+        .iter()
+        .any(|arg| arg.chars().any(char::is_control))
+    {
+        return Err("control character in command".into());
+    }
+    check_path_under(program, root, stat).map_err(|e| format!("unsafe command: {e:?}"))?;
     if !valid_app_id(&manifest.id) {
         return Err("invalid app id".into());
     }
@@ -260,7 +269,7 @@ mod tests {
             fs::write(
                 &manifest,
                 format!(
-                    "id='com.albox.app.demo'\nname='Demo'\nicon='demo.png'\ncommand='{}'\n",
+                    "id='com.albox.app.demo'\nname='Demo'\nicon='demo.png'\ncommand=['{}']\n",
                     command.display()
                 ),
             )
@@ -311,7 +320,7 @@ mod tests {
             fs::write(
                 &manifest,
                 format!(
-                    "id='{id}'\nname='Demo'\nicon='i'\ncommand='{}'\n",
+                    "id='{id}'\nname='Demo'\nicon='i'\ncommand=['{}']\n",
                     command.display()
                 ),
             )
@@ -352,7 +361,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             icon: "x".into(),
-            command: "/x".into(),
+            command: vec!["/x".into()],
             env: BTreeMap::new(),
         };
         let catalog = |apps: &[(&str, &str)]| Catalog {
@@ -365,6 +374,32 @@ mod tests {
         image.add_installed(catalog(&[("a", "installed"), ("b", "installed")]));
         assert_eq!(image.find("a").unwrap().name, "image");
         assert_eq!(image.find("b").unwrap().name, "installed");
+    }
+
+    #[test]
+    fn command_is_a_list_of_the_program_and_its_arguments() {
+        let fixture = Fixture::new();
+        let stat = TestStat::new(&fixture.root);
+        let run = fixture.command.display();
+        let scan = |command: &str| {
+            let head = "id='com.albox.app.demo'\nname='Demo'\nicon='i'\n";
+            fs::write(&fixture.manifest, format!("{head}command={command}\n")).unwrap();
+            let catalog = Catalog::scan_with_stat(&fixture.root, &stat).unwrap();
+            catalog
+                .find("com.albox.app.demo")
+                .map(|app| app.command.clone())
+        };
+        let command = scan(&format!("['{run}', '--full screen', '']")).unwrap();
+        assert_eq!(command[1..], ["--full screen", ""]);
+        for refused in [
+            format!("'{run}'"),
+            "[]".into(),
+            "['/bin/sh']".into(),
+            format!("['{run}', 1]"),
+            format!("['{run}', \"a\\tb\"]"),
+        ] {
+            assert_eq!(scan(&refused), None, "{refused}");
+        }
     }
 
     #[test]
@@ -389,12 +424,12 @@ mod tests {
     fn manifest_no_preferences() {
         let fixture = Fixture::new();
         let stat = TestStat::new(&fixture.root);
-        fs::write(&fixture.manifest,format!("id='com.albox.app.demo'\nname='Demo'\nicon='demo.png'\ncommand='{}'\n[preferences]\nread=['x.y']\n",fixture.command.display())).unwrap();
+        fs::write(&fixture.manifest,format!("id='com.albox.app.demo'\nname='Demo'\nicon='demo.png'\ncommand=['{}']\n[preferences]\nread=['x.y']\n",fixture.command.display())).unwrap();
         assert!(fixture.scan(&stat).find("com.albox.app.demo").is_none());
         fs::write(
             &fixture.manifest,
             format!(
-                "id='com.albox.app.demo'\nname='Demo'\nicon='demo.png'\ncommand='{}'\n",
+                "id='com.albox.app.demo'\nname='Demo'\nicon='demo.png'\ncommand=['{}']\n",
                 fixture.command.display()
             ),
         )
@@ -414,7 +449,7 @@ mod tests {
         fs::write(
             &manifest,
             format!(
-                "id='demo'\nname='Demo'\nicon='i'\ncommand='{}'\n",
+                "id='demo'\nname='Demo'\nicon='i'\ncommand=['{}']\n",
                 command.display()
             ),
         )
@@ -433,7 +468,7 @@ mod tests {
         println!("MANIFEST_ONLY PASS");
         fs::write(
             &fixture.manifest,
-            "id='wrong'\nname='Demo'\nicon='i'\ncommand='/bin/sh'\n",
+            "id='wrong'\nname='Demo'\nicon='i'\ncommand=['/bin/sh']\n",
         )
         .unwrap();
         assert!(fixture.scan(&stat).find("com.albox.app.demo").is_none());
