@@ -20,12 +20,12 @@ pub enum SpawnError {
 #[derive(Debug, PartialEq, Eq)]
 pub struct SpawnPlan {
     pub path: PathBuf,
+    /// Holds the `app.toml` of the app.
+    pub app_dir: PathBuf,
     pub args: Vec<String>,
     pub target: Target,
     /// The minted fd must be dup'd to this number; all other fds are closed.
     pub fd: i32,
-    /// The complete child environment. Nothing is inherited.
-    pub env: Vec<(String, String)>,
 }
 
 /// Request payload -> plan, or the first refusal.
@@ -41,10 +41,10 @@ pub fn prepare(
     let target = resolve_target(lookup).map_err(SpawnError::Target)?;
     Ok(SpawnPlan {
         path: entry.path.clone(),
+        app_dir: Path::new(entry.root).join(id.as_str()),
         args: entry.args.clone(),
         target,
         fd: WAYLAND_FD,
-        env: vec![("WAYLAND_SOCKET".into(), WAYLAND_FD.to_string())],
     })
 }
 
@@ -56,10 +56,11 @@ mod tests {
     const T: &[u8] = b"a\t/usr/apps/a/run\t-x\n";
 
     #[test]
-    fn plan_has_fixed_env_fd_and_user() {
+    fn plan_has_fixed_fd_and_user() {
         let t = Table::parse(T).unwrap();
         let p = prepare(b"a", &t, &FakeFs::good(), |_| Some((1000, 1001))).unwrap();
         assert_eq!(p.path, PathBuf::from("/usr/apps/a/run"));
+        assert_eq!(p.app_dir, PathBuf::from("/usr/apps/a"));
         assert_eq!(p.args, ["-x"]);
         assert_eq!(
             p.target,
@@ -69,7 +70,6 @@ mod tests {
             }
         );
         assert_eq!(p.fd, 3);
-        assert_eq!(p.env, [("WAYLAND_SOCKET".to_owned(), "3".to_owned())]);
     }
 
     #[test]

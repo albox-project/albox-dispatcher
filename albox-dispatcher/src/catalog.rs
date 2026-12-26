@@ -1,7 +1,7 @@
 //! Catalog of trusted app manifests under `/usr/apps` and `/opt/apps`.
 use serde::Deserialize;
 use spawn_core::{
-    check_path_under, AppId, FileKind, PathError, PathStat, RealStat, APPS_ROOT,
+    check_env, check_path_under, AppId, FileKind, PathError, PathStat, RealStat, APPS_ROOT,
     INSTALLED_APPS_ROOT,
 };
 use std::collections::BTreeMap;
@@ -15,6 +15,9 @@ pub struct AppManifest {
     pub name: String,
     pub icon: String,
     pub command: PathBuf,
+    /// The complete environment of the app, set by `albox-spawn`.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -172,7 +175,7 @@ fn validate_manifest(
     if !valid_app_id(&manifest.id) {
         return Err("invalid app id".into());
     }
-    Ok(())
+    check_env(&manifest.env)
 }
 
 /// Reverse domain name ids, such as `org.example.player`. Under `com.albox.`
@@ -350,6 +353,7 @@ mod tests {
             name: name.into(),
             icon: "x".into(),
             command: "/x".into(),
+            env: BTreeMap::new(),
         };
         let catalog = |apps: &[(&str, &str)]| Catalog {
             apps: apps
@@ -361,6 +365,24 @@ mod tests {
         image.add_installed(catalog(&[("a", "installed"), ("b", "installed")]));
         assert_eq!(image.find("a").unwrap().name, "image");
         assert_eq!(image.find("b").unwrap().name, "installed");
+    }
+
+    #[test]
+    fn manifest_env_is_optional_and_checked() {
+        let fixture = Fixture::new();
+        let stat = TestStat::new(&fixture.root);
+        let base = fs::read_to_string(&fixture.manifest).unwrap();
+        let scan = |env: &str| {
+            fs::write(&fixture.manifest, format!("{base}{env}")).unwrap();
+            Catalog::scan_with_stat(&fixture.root, &stat).unwrap()
+        };
+        assert!(scan("").find("com.albox.app.demo").unwrap().env.is_empty());
+        let catalog = scan("[env]\nLD_LIBRARY_PATH='/x/lib'\n");
+        let env = &catalog.find("com.albox.app.demo").unwrap().env;
+        assert_eq!(env["LD_LIBRARY_PATH"], "/x/lib");
+        assert!(scan("[env]\nWAYLAND_SOCKET='4'\n")
+            .find("com.albox.app.demo")
+            .is_none());
     }
 
     #[test]

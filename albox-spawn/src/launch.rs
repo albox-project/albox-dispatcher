@@ -3,8 +3,10 @@
 //! of plain syscalls on pre-built data and never allocates.
 
 use spawn_core::{
-    prepare, system_user, SpawnError, SpawnPlan, Table, APPS_ROOT, INSTALLED_APPS_ROOT, WAYLAND_FD,
+    manifest_env, prepare, system_user, SpawnError, SpawnPlan, Table, APPS_ROOT,
+    INSTALLED_APPS_ROOT, WAYLAND_FD,
 };
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::Read;
@@ -106,8 +108,9 @@ impl Launcher for RealLauncher {
             &spawn_core::RealStat,
             system_user,
         )?;
+        let env = app_env(&plan.app_dir, self.owner_uid)?;
         let exe = open_exe(&plan.path, self.owner_uid).map_err(err)?;
-        spawn(&plan, exe, wayland)
+        spawn(&plan, &env, exe, wayland)
     }
 }
 
@@ -138,11 +141,25 @@ fn prepare_plan(
     Ok(plan)
 }
 
-/// Read the table through fds we hold: open the parent directory without
+/// The complete environment of the app: the `[env]` table of its own manifest.
+fn app_env(app_dir: &Path, owner: u32) -> Result<BTreeMap<String, String>, StartError> {
+    let manifest =
+        read_owned(&app_dir.join("app.toml"), owner).ok_or(err("manifest_unreadable"))?;
+    manifest_env(&manifest).map_err(|e| {
+        eprintln!("albox-spawn: {}/app.toml: {e}", app_dir.display());
+        err("bad_manifest")
+    })
+}
+
+fn load_table(path: &Path, root: &'static str, owner: u32) -> Option<Table> {
+    Table::parse_under(&read_owned(path, owner)?, root).ok()
+}
+
+/// Read a small root-owned file through fds we hold: open the parent directory without
 /// following a symlink, then `openat2` the file inside it with no symlinks.
 /// Owner and mode are checked on the directory and file objects held, not on
 /// a path that could change between check and read.
-fn load_table(path: &Path, root: &'static str, owner: u32) -> Option<Table> {
+fn read_owned(path: &Path, owner: u32) -> Option<Vec<u8>> {
     let dir_path = cstr(path.parent()?)?;
     let name = cstr(Path::new(path.file_name()?))?;
     // SAFETY: `dir_path` is NUL-terminated; the kernel only reads it.
@@ -178,7 +195,7 @@ fn load_table(path: &Path, root: &'static str, owner: u32) -> Option<Table> {
         .take(spawn_core::MAX_TABLE_BYTES as u64 + 1)
         .read_to_end(&mut buf)
         .ok()?;
-    Table::parse_under(&buf, root).ok()
+    (buf.len() <= spawn_core::MAX_TABLE_BYTES).then_some(buf)
 }
 
 fn cstr(p: &Path) -> Option<CString> {
@@ -249,8 +266,13 @@ enum Fail {
     Child(u8),
 }
 
-fn spawn(plan: &SpawnPlan, exe: OwnedFd, wayland: OwnedFd) -> Result<i32, StartError> {
-    spawn_inner(plan, exe, wayland).map_err(|f| match f {
+fn spawn(
+    plan: &SpawnPlan,
+    env: &BTreeMap<String, String>,
+    exe: OwnedFd,
+    wayland: OwnedFd,
+) -> Result<i32, StartError> {
+    spawn_inner(plan, env, exe, wayland).map_err(|f| match f {
         Fail::Setup(e) => e,
         Fail::Child(0) => {
             eprintln!("albox-spawn: child step 0 failed (no answer)");
@@ -263,12 +285,18 @@ fn spawn(plan: &SpawnPlan, exe: OwnedFd, wayland: OwnedFd) -> Result<i32, StartE
     })
 }
 
-fn spawn_inner(plan: &SpawnPlan, exe: OwnedFd, wayland: OwnedFd) -> Result<i32, Fail> {
-    spawn_inner_impl(plan, exe, wayland, true)
+fn spawn_inner(
+    plan: &SpawnPlan,
+    env: &BTreeMap<String, String>,
+    exe: OwnedFd,
+    wayland: OwnedFd,
+) -> Result<i32, Fail> {
+    spawn_inner_impl(plan, env, exe, wayland, true)
 }
 
 fn spawn_inner_impl(
     plan: &SpawnPlan,
+    env: &BTreeMap<String, String>,
     exe: OwnedFd,
     wayland: OwnedFd,
     drop_privs: bool,
@@ -280,8 +308,7 @@ fn spawn_inner_impl(
     for a in &plan.args {
         argv.push(cstring(a).ok_or(setup("bad_table"))?);
     }
-    let envs: Vec<CString> = plan
-        .env
+    let envs: Vec<CString> = env
         .iter()
         .map(|(k, v)| cstring(&format!("{k}={v}")))
         .collect::<Option<_>>()
@@ -594,6 +621,29 @@ mod tests {
     }
 
     #[test]
+    fn app_env_comes_from_a_safe_manifest() {
+        let d = dir("app-env");
+        let manifest = d.join("app.toml");
+        assert_eq!(app_env(&d, me()), Err(err("manifest_unreadable")));
+
+        put(&manifest, b"id='a'\nname='A'\n", 0o644);
+        assert_eq!(app_env(&d, me()), Ok(BTreeMap::new()));
+
+        let env = b"id='a'\n[env]\nLD_LIBRARY_PATH='/opt/apps/a/lib'\n";
+        put(&manifest, env, 0o644);
+        let want = [("LD_LIBRARY_PATH".into(), "/opt/apps/a/lib".into())];
+        assert_eq!(app_env(&d, me()), Ok(BTreeMap::from(want)));
+        assert_eq!(app_env(&d, me() + 1), Err(err("manifest_unreadable")));
+
+        put(&manifest, env, 0o666);
+        assert_eq!(app_env(&d, me()), Err(err("manifest_unreadable")));
+
+        put(&manifest, b"[env]\nWAYLAND_SOCKET='4'\n", 0o644);
+        assert_eq!(app_env(&d, me()), Err(err("bad_manifest")));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn open_exe_accepts_and_refuses() {
         // Assumes TMPDIR crosses no symlink (/tmp on this host).
         let d = dir("exe");
@@ -732,20 +782,21 @@ mod tests {
         let binary = std::env::current_exe().unwrap();
         let plan = SpawnPlan {
             path: binary.clone(),
+            app_dir: PathBuf::new(),
             args: vec!["--exact".into(), "launch::tests::child_probe_noop".into()],
             target: spawn_core::Target {
                 uid: me(),
                 gid: unsafe { libc::getegid() },
             },
             fd: spawn_core::WAYLAND_FD,
-            env: vec![
-                ("WAYLAND_SOCKET".into(), "3".into()),
-                ("ALBOX_SPAWN_TEST_CHILD_PROBE".into(), "1".into()),
-            ],
         };
+        let env = BTreeMap::from([
+            ("WAYLAND_SOCKET".into(), "3".into()),
+            ("ALBOX_SPAWN_TEST_CHILD_PROBE".into(), "1".into()),
+        ]);
         let exe = OwnedFd::from(File::open(binary).unwrap());
         let (mut parent, child_socket) = UnixStream::pair().unwrap();
-        let pid = spawn_inner_impl(&plan, exe, child_socket.into(), false).unwrap();
+        let pid = spawn_inner_impl(&plan, &env, exe, child_socket.into(), false).unwrap();
         let mut output = String::new();
         parent.read_to_string(&mut output).unwrap();
         let mut status = 0;
@@ -798,19 +849,19 @@ mod tests {
     fn child_failure_byte_reaches_parent() {
         let plan = SpawnPlan {
             path: PathBuf::from("/dev/null"),
+            app_dir: PathBuf::new(),
             args: vec![],
             target: spawn_core::Target {
                 uid: 12345,
                 gid: 12345,
             },
             fd: WAYLAND_FD,
-            env: vec![],
         };
         let exe = OwnedFd::from(File::open("/dev/null").unwrap());
         let (a, _b) = UnixStream::pair().unwrap();
         let want = if me() == 0 { 15 } else { 10 };
         assert_eq!(
-            spawn_inner(&plan, exe, OwnedFd::from(a)),
+            spawn_inner(&plan, &BTreeMap::new(), exe, OwnedFd::from(a)),
             Err(Fail::Child(want))
         );
     }

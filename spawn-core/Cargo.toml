@@ -8,3 +8,5 @@ publish = false
 [dependencies]
 libc.workspace = true
 albox-ipc.workspace = true
+serde.workspace = true
+toml.workspace = true

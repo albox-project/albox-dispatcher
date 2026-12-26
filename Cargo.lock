@@ -152,6 +152,8 @@ version = "0.1.0"
 dependencies = [
  "albox-ipc",
  "libc",
+ "serde",
+ "toml",
 ]
 
 [[package]]
