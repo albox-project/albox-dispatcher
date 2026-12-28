@@ -1,0 +1,3 @@
+id = "com.albox.system.dispatcher"
+exe = "/usr/bin/albox-dispatcher"
+uid = 1501
