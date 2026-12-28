@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::path::{check_path_under, PathError, PathStat};
 use crate::request::{AppId, RequestError};
 use crate::table::Table;
-use crate::target::{resolve_target, Target, TargetError};
+use crate::target::{Target, TargetError};
 
 /// Fd number the minted Wayland socket must have in the child.
 pub const WAYLAND_FD: i32 = 3;
@@ -33,12 +33,15 @@ pub fn prepare(
     payload: &[u8],
     table: &Table,
     fs: &dyn PathStat,
-    lookup: impl FnOnce(&str) -> Option<(u32, u32)>,
+    target: impl FnOnce(&AppId) -> Result<Target, TargetError>,
 ) -> Result<SpawnPlan, SpawnError> {
     let id: AppId = AppId::parse(payload).map_err(SpawnError::Request)?;
     let entry = table.get(&id).ok_or(SpawnError::UnknownId)?;
     check_path_under(&entry.path, Path::new(entry.root), fs).map_err(SpawnError::Path)?;
-    let target = resolve_target(lookup).map_err(SpawnError::Target)?;
+    let target = target(&id).map_err(SpawnError::Target)?;
+    if target.uid == 0 || target.gid == 0 {
+        return Err(SpawnError::Target(TargetError::Root));
+    }
     Ok(SpawnPlan {
         path: entry.path.clone(),
         app_dir: Path::new(entry.root).join(id.as_str()),
@@ -58,15 +61,21 @@ mod tests {
     #[test]
     fn plan_has_fixed_fd_and_user() {
         let t = Table::parse(T).unwrap();
-        let p = prepare(b"a", &t, &FakeFs::good(), |_| Some((1000, 1001))).unwrap();
+        let p = prepare(b"a", &t, &FakeFs::good(), |_| {
+            Ok(Target {
+                uid: 10000,
+                gid: 10000,
+            })
+        })
+        .unwrap();
         assert_eq!(p.path, PathBuf::from("/usr/apps/a/run"));
         assert_eq!(p.app_dir, PathBuf::from("/usr/apps/a"));
         assert_eq!(p.args, ["-x"]);
         assert_eq!(
             p.target,
             Target {
-                uid: 1000,
-                gid: 1001
+                uid: 10000,
+                gid: 10000,
             }
         );
         assert_eq!(p.fd, 3);
@@ -76,7 +85,12 @@ mod tests {
     fn refusals_in_order() {
         let t = Table::parse(T).unwrap();
         let fs = FakeFs::good();
-        let ok = |_: &str| Some((1000, 1000));
+        let ok = |_: &AppId| {
+            Ok(Target {
+                uid: 10000,
+                gid: 10000,
+            })
+        };
         assert_eq!(
             prepare(b"a -x", &t, &fs, ok),
             Err(SpawnError::Request(RequestError::BadByte))
@@ -87,11 +101,11 @@ mod tests {
             Err(SpawnError::Path(_))
         ));
         assert_eq!(
-            prepare(b"a", &t, &fs, |_| Some((0, 0))),
+            prepare(b"a", &t, &fs, |_| Ok(Target { uid: 0, gid: 10000 })),
             Err(SpawnError::Target(TargetError::Root))
         );
         assert_eq!(
-            prepare(b"a", &t, &fs, |_| None),
+            prepare(b"a", &t, &fs, |_| Err(TargetError::Missing)),
             Err(SpawnError::Target(TargetError::Missing))
         );
     }

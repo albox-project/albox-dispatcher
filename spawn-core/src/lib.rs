@@ -17,4 +17,6 @@ pub use path::{check_path, check_path_under, FileKind, FileMeta, PathError, Path
 pub use plan::{prepare, SpawnError, SpawnPlan, WAYLAND_FD};
 pub use request::{AppId, RequestError, MAX_ID_LEN};
 pub use table::{Entry, Table, TableError, APPS_ROOT, INSTALLED_APPS_ROOT, MAX_TABLE_BYTES};
-pub use target::{resolve_target, system_user, Target, TargetError, TARGET_USER};
+pub use target::{
+    system_user, Target, TargetError, UidMap, UidMapError, APP_UID_BASE, APP_UID_MAX,
+};

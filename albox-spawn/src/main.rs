@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const DEFAULT_SOCKET: &str = "/run/albox-spawn/spawn.sock";
 const DEFAULT_TABLE: &str = "/etc/albox-dispatch/spawn.table";
 const DEFAULT_INSTALLED_TABLE: &str = "/mnt/data/albox-install/spawn.table";
+const DEFAULT_UID_MAP: &str = "/mnt/data/albox-spawn/uids";
 /// Account whose uid may talk to the helper.
 const CLIENT_USER: &str = "albox-sys";
 
@@ -49,6 +50,7 @@ struct Args {
     socket: PathBuf,
     table: PathBuf,
     installed_table: PathBuf,
+    uid_map: PathBuf,
     client_uid: Option<u32>,
 }
 
@@ -65,6 +67,7 @@ where
         socket: DEFAULT_SOCKET.into(),
         table: DEFAULT_TABLE.into(),
         installed_table: DEFAULT_INSTALLED_TABLE.into(),
+        uid_map: DEFAULT_UID_MAP.into(),
         client_uid: None,
     };
     let mut it = args.into_iter().map(Into::into);
@@ -74,6 +77,7 @@ where
             "--socket" => a.socket = v.into(),
             "--table" => a.table = v.into(),
             "--installed-table" => a.installed_table = v.into(),
+            "--uid-map" => a.uid_map = v.into(),
             "--client-uid" => a.client_uid = Some(v.parse().map_err(|_| "bad --client-uid")?),
             _ => return Err(format!("unknown option {k}")),
         }
@@ -159,6 +163,7 @@ fn run() -> Result<(), String> {
         launch::RealLauncher {
             table: args.table,
             installed_table: args.installed_table,
+            uid_map: args.uid_map,
             owner_uid: 0,
             client_uid: uid,
         },

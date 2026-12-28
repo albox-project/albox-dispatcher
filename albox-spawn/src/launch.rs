@@ -3,13 +3,13 @@
 //! of plain syscalls on pre-built data and never allocates.
 
 use spawn_core::{
-    manifest_env, prepare, system_user, SpawnError, SpawnPlan, Table, APPS_ROOT,
-    INSTALLED_APPS_ROOT, WAYLAND_FD,
+    manifest_env, prepare, AppId, SpawnError, SpawnPlan, Table, Target, TargetError, UidMap,
+    APPS_ROOT, INSTALLED_APPS_ROOT, WAYLAND_FD,
 };
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -92,6 +92,8 @@ pub struct RealLauncher {
     /// Written by albox-install. It may be absent, and cannot replace an app of
     /// `table`.
     pub installed_table: PathBuf,
+    /// Persisted `app_id -> uid` map.
+    pub uid_map: PathBuf,
     /// The only uid that may own the table and the app binaries.
     pub owner_uid: u32,
     pub client_uid: u32,
@@ -99,19 +101,136 @@ pub struct RealLauncher {
 
 impl Launcher for RealLauncher {
     fn start(&mut self, id: &spawn_core::AppId, wayland: OwnedFd) -> Result<i32, StartError> {
+        let uid_map = &self.uid_map;
+        let owner_uid = self.owner_uid;
+        let client_uid = self.client_uid;
         let plan = prepare_plan(
             &self.table,
             &self.installed_table,
-            self.owner_uid,
-            self.client_uid,
+            owner_uid,
+            client_uid,
             id,
             &spawn_core::RealStat,
-            system_user,
+            |app_id| resolve_app_uid(uid_map, app_id, owner_uid, client_uid),
         )?;
         let env = app_env(&plan.app_dir, self.owner_uid)?;
         let exe = open_exe(&plan.path, self.owner_uid).map_err(err)?;
         spawn(&plan, &env, exe, wayland)
     }
+}
+
+/// Look up or assign a stable per-app UID/GID persisted at `path`.
+fn resolve_app_uid(
+    path: &Path,
+    id: &AppId,
+    owner: u32,
+    client_uid: u32,
+) -> Result<Target, TargetError> {
+    let fail = |msg: &str| {
+        eprintln!("albox-spawn: uid map {}: {msg}", path.display());
+        TargetError::Missing
+    };
+    let dir_path = path.parent().and_then(cstr).ok_or_else(|| fail("bad parent"))?;
+    let name = path
+        .file_name()
+        .map(Path::new)
+        .and_then(cstr)
+        .ok_or_else(|| fail("bad file name"))?;
+    // SAFETY: `dir_path` is NUL-terminated; the kernel only reads it.
+    let dfd = unsafe {
+        libc::open(
+            dir_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dfd < 0 {
+        return Err(fail(&format!(
+            "open parent: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: open just returned this fd and nothing else owns it.
+    let dir = File::from(unsafe { OwnedFd::from_raw_fd(dfd) });
+    let dm = dir.metadata().map_err(|e| fail(&format!("stat parent: {e}")))?;
+    if !dm.is_dir() || dm.uid() != owner || dm.mode() & 0o022 != 0 {
+        return Err(fail("unsafe parent dir owner or mode"));
+    }
+
+    let mut map = match openat2_raw(
+        dir.as_raw_fd(),
+        &name,
+        libc::O_RDONLY | libc::O_CLOEXEC,
+        RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH,
+    ) {
+        Ok(fd) => {
+            let mut f = File::from(fd);
+            let m = f.metadata().map_err(|e| fail(&format!("stat file: {e}")))?;
+            if !m.is_file() || m.uid() != owner || m.mode() & 0o022 != 0 {
+                return Err(fail("unsafe file owner or mode"));
+            }
+            let mut buf = Vec::new();
+            (&mut f)
+                .take(spawn_core::MAX_TABLE_BYTES as u64 + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| fail(&format!("read file: {e}")))?;
+            if buf.len() > spawn_core::MAX_TABLE_BYTES {
+                return Err(fail("file exceeds MAX_TABLE_BYTES"));
+            }
+            UidMap::parse(&buf).map_err(|e| fail(&format!("parse: {e:?}")))?
+        }
+        Err(libc::ENOENT) => UidMap::default(),
+        Err(errno) => return Err(fail(&format!("open file: errno {errno}"))),
+    };
+
+    let (target, changed) = map.assign(id, &[0, owner, client_uid]).inspect_err(|e| {
+        eprintln!("albox-spawn: uid map {}: assign {e:?}", path.display());
+    })?;
+    if changed {
+        let encoded = map.encode().inspect_err(|e| {
+            eprintln!("albox-spawn: uid map {}: encode {e:?}", path.display());
+        })?;
+        let tmp_name = CString::new(".uids.tmp").expect("static");
+        // SAFETY: `tmp_name` is NUL-terminated; `dir` is held open without symlinks.
+        let tfd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                tmp_name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if tfd < 0 {
+            return Err(fail(&format!(
+                "open tmp: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: openat returned a new fd that nothing else owns.
+        let mut tmp = File::from(unsafe { OwnedFd::from_raw_fd(tfd) });
+        tmp.write_all(&encoded)
+            .map_err(|e| fail(&format!("write tmp: {e}")))?;
+        tmp.sync_all()
+            .map_err(|e| fail(&format!("fsync tmp: {e}")))?;
+        drop(tmp);
+        // SAFETY: both names are NUL-terminated; `dir` is a valid directory fd.
+        if unsafe {
+            libc::renameat(
+                dir.as_raw_fd(),
+                tmp_name.as_ptr(),
+                dir.as_raw_fd(),
+                name.as_ptr(),
+            )
+        } < 0
+        {
+            return Err(fail(&format!(
+                "renameat: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        dir.sync_all()
+            .map_err(|e| fail(&format!("fsync dir: {e}")))?;
+    }
+    Ok(target)
 }
 
 fn prepare_plan(
@@ -121,7 +240,7 @@ fn prepare_plan(
     client_uid: u32,
     id: &spawn_core::AppId,
     fs: &dyn spawn_core::PathStat,
-    lookup: impl FnOnce(&str) -> Option<(u32, u32)>,
+    target_for: impl FnOnce(&AppId) -> Result<Target, TargetError>,
 ) -> Result<SpawnPlan, StartError> {
     let mut table = load_table(table_path, APPS_ROOT, owner_uid).ok_or(err("table_unreadable"))?;
     if table.get(id).is_none() {
@@ -129,13 +248,17 @@ fn prepare_plan(
             table = installed;
         }
     }
-    let plan = prepare(id.as_str().as_bytes(), &table, fs, lookup).map_err(|e| match e {
+    let plan = prepare(id.as_str().as_bytes(), &table, fs, target_for).map_err(|e| match e {
         SpawnError::Request(_) => err("bad_request"),
         SpawnError::UnknownId => err("unknown_id"),
         SpawnError::Path(_) => err("path_refused"),
         SpawnError::Target(_) => err("target_refused"),
     })?;
-    if plan.target.uid == client_uid {
+    if plan.target.uid == 0
+        || plan.target.gid == 0
+        || plan.target.uid == client_uid
+        || plan.target.uid == owner_uid
+    {
         return Err(err("target_refused"));
     }
     Ok(plan)
@@ -202,7 +325,7 @@ fn cstr(p: &Path) -> Option<CString> {
     CString::new(p.as_os_str().as_bytes()).ok()
 }
 
-fn openat2(dir: RawFd, path: &CString, flags: i32, resolve: u64) -> Result<OwnedFd, ()> {
+fn openat2_raw(dir: RawFd, path: &CString, flags: i32, resolve: u64) -> Result<OwnedFd, i32> {
     let how = OpenHow {
         flags: flags as u64,
         mode: 0,
@@ -220,10 +343,14 @@ fn openat2(dir: RawFd, path: &CString, flags: i32, resolve: u64) -> Result<Owned
         )
     };
     if fd < 0 {
-        return Err(());
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
     }
     // SAFETY: the syscall returned a new fd that nothing else owns.
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+fn openat2(dir: RawFd, path: &CString, flags: i32, resolve: u64) -> Result<OwnedFd, ()> {
+    openat2_raw(dir, path, flags, resolve).map_err(|_| ())
 }
 
 /// Open the app binary refusing symlinks and magic links, then re-check the
@@ -693,27 +820,264 @@ mod tests {
     }
 
     #[test]
-    fn prepare_plan_refuses_client_uid_equality() {
+    fn prepare_plan_refuses_zero_owner_and_client_uid() {
         let d = dir("prepare-plan");
         let table_path = d.join("spawn.table");
         put(&table_path, TABLE, 0o600);
         let none = d.join("none");
         let id = spawn_core::AppId::parse(b"a").unwrap();
-        let me = me();
-        assert_eq!(
-            prepare_plan(&table_path, &none, me, me, &id, &TestFs, |_| Some((
-                me,
-                me + 1
-            ))),
-            Err(err("target_refused"))
-        );
+        let owner = me();
+        let client = owner + 1;
+        for bad in [0, owner, client] {
+            assert_eq!(
+                prepare_plan(&table_path, &none, owner, client, &id, &TestFs, |_| {
+                    Ok(Target { uid: bad, gid: bad })
+                }),
+                Err(err("target_refused")),
+                "bad uid {bad}"
+            );
+        }
         assert!(
-            prepare_plan(&table_path, &none, me, me + 1, &id, &TestFs, |_| Some((
-                me,
-                me + 1
-            )))
+            prepare_plan(&table_path, &none, owner, client, &id, &TestFs, |_| {
+                Ok(Target {
+                    uid: 10000,
+                    gid: 10000,
+                })
+            })
             .is_ok()
         );
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn resolve_app_uid_persists_and_refuses_unsafe() {
+        let d = dir("uid-map");
+        let map_path = d.join("uids");
+        let a = AppId::parse(b"app-a").unwrap();
+        let b = AppId::parse(b"app-b").unwrap();
+        let t1 = resolve_app_uid(&map_path, &a, me(), me() + 1).unwrap();
+        assert_eq!(
+            t1,
+            Target {
+                uid: 10000,
+                gid: 10000
+            }
+        );
+        // Same app returns same UID after reload.
+        assert_eq!(resolve_app_uid(&map_path, &a, me(), me() + 1).unwrap(), t1);
+        let t2 = resolve_app_uid(&map_path, &b, me(), me() + 1).unwrap();
+        assert_eq!(
+            t2,
+            Target {
+                uid: 10001,
+                gid: 10001
+            }
+        );
+        // Wrong owner refused.
+        assert!(resolve_app_uid(&map_path, &a, me() + 1, me() + 2).is_err());
+        // Group/world-writable file refused.
+        std::fs::set_permissions(&map_path, std::fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(resolve_app_uid(&map_path, &a, me(), me() + 1).is_err());
+        std::fs::set_permissions(&map_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Symlinked file refused.
+        let link = d.join("link");
+        symlink("uids", &link).unwrap();
+        assert!(resolve_app_uid(&link, &a, me(), me() + 1).is_err());
+        // Symlinked dir refused.
+        let dlink = std::env::temp_dir().join(format!("albox-spawn-udl-{}", std::process::id()));
+        let _ = std::fs::remove_file(&dlink);
+        symlink(&d, &dlink).unwrap();
+        assert!(resolve_app_uid(&dlink.join("uids"), &a, me(), me() + 1).is_err());
+        std::fs::remove_file(&dlink).unwrap();
+        // Group/world-writable parent dir refused.
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(resolve_app_uid(&map_path, &a, me(), me() + 1).is_err());
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Existing entry matching client_uid refused.
+        assert!(resolve_app_uid(&map_path, &a, me(), 10000).is_err());
+        if me() == 0 {
+            let c_dir = cstr(&d).unwrap();
+            let c_file = cstr(&map_path).unwrap();
+            // Parent owned by 0, file owned by 1000 -> must fail file owner check.
+            assert_eq!(unsafe { libc::chown(c_file.as_ptr(), 1000, 1000) }, 0);
+            assert!(resolve_app_uid(&map_path, &a, 0, 1501).is_err());
+            assert_eq!(unsafe { libc::chown(c_file.as_ptr(), 0, 0) }, 0);
+            // File owned by 0, parent owned by 1000 -> must fail parent owner check.
+            assert_eq!(unsafe { libc::chown(c_dir.as_ptr(), 1000, 1000) }, 0);
+            assert!(resolve_app_uid(&map_path, &a, 0, 1501).is_err());
+            assert_eq!(unsafe { libc::chown(c_dir.as_ptr(), 0, 0) }, 0);
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn nproc_probe_noop() {
+        let Ok(mode) = std::env::var("ALBOX_SPAWN_NPROC_PROBE_MODE") else {
+            return;
+        };
+        let uid = unsafe { libc::geteuid() };
+        let pid = unsafe { libc::getpid() };
+        let msg = if mode == "saturate" {
+            let mut forked = 0u32;
+            let mut children = Vec::new();
+            for _ in 0..128 {
+                let c = unsafe { libc::fork() };
+                if c == 0 {
+                    unsafe {
+                        libc::pause();
+                        libc::_exit(0);
+                    }
+                } else if c > 0 {
+                    forked += 1;
+                    children.push(c);
+                } else {
+                    break;
+                }
+            }
+            format!("pid={pid} uid={uid} forked={forked}\n")
+        } else {
+            let c = unsafe { libc::fork() };
+            if c == 0 {
+                unsafe { libc::_exit(0) };
+            } else if c > 0 {
+                let mut st = 0;
+                unsafe { libc::waitpid(c, &mut st, 0) };
+                let kill_rc = std::env::var("ALBOX_SPAWN_NPROC_PEER_PID")
+                    .ok()
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .map(|p| unsafe {
+                        if libc::kill(p, 0) < 0 {
+                            *libc::__errno_location()
+                        } else {
+                            0
+                        }
+                    })
+                    .unwrap_or(-1);
+                format!("fork=ok uid={uid} kill_errno={kill_rc}\n")
+            } else {
+                let e = unsafe { *libc::__errno_location() };
+                format!("fork=err errno={e} uid={uid}\n")
+            }
+        };
+        let b = msg.as_bytes();
+        unsafe { libc::write(spawn_core::WAYLAND_FD, b.as_ptr().cast(), b.len()) };
+        if mode == "saturate" {
+            unsafe { libc::pause() };
+        }
+    }
+
+    #[test]
+    #[ignore = "requires unprivileged userns (unshare --user --map-auto --map-root-user)"]
+    fn isolated_apps_do_not_exhaust_nproc() {
+        assert_eq!(me(), 0, "run under unshare --user --map-auto --map-root-user");
+        let d = dir("nproc-iso");
+        let map_path = d.join("uids");
+        let app_a = AppId::parse(b"app-a").unwrap();
+        let app_b = AppId::parse(b"app-b").unwrap();
+        let target_a = resolve_app_uid(&map_path, &app_a, 0, 1501).unwrap();
+        let target_a_again = resolve_app_uid(&map_path, &app_a, 0, 1501).unwrap();
+        let target_b = resolve_app_uid(&map_path, &app_b, 0, 1501).unwrap();
+        assert_eq!(target_a, target_a_again);
+        assert_ne!(target_a.uid, target_b.uid);
+
+        let binary = std::env::current_exe().unwrap();
+        let launch_probe = |target: spawn_core::Target, mode: &str, peer: Option<i32>| {
+            let plan = SpawnPlan {
+                path: binary.clone(),
+                app_dir: PathBuf::new(),
+                args: vec!["--exact".into(), "launch::tests::nproc_probe_noop".into()],
+                target,
+                fd: spawn_core::WAYLAND_FD,
+            };
+            let mut env = BTreeMap::from([
+                ("WAYLAND_SOCKET".into(), "3".into()),
+                ("ALBOX_SPAWN_NPROC_PROBE_MODE".into(), mode.into()),
+            ]);
+            if let Some(p) = peer {
+                env.insert("ALBOX_SPAWN_NPROC_PEER_PID".into(), p.to_string());
+            }
+            let exe = OwnedFd::from(File::open(&binary).unwrap());
+            let (parent, child_socket) = UnixStream::pair().unwrap();
+            let pid = spawn_inner_impl(&plan, &env, exe, child_socket.into(), true).unwrap();
+            (pid, parent)
+        };
+
+        struct KillGroup(i32);
+        impl Drop for KillGroup {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::kill(-self.0, libc::SIGKILL);
+                    let mut st = 0;
+                    libc::waitpid(self.0, &mut st, 0);
+                }
+            }
+        }
+
+        let (pid_a, mut rd_a) = launch_probe(target_a, "saturate", None);
+        let _guard_a = KillGroup(pid_a);
+        let mut line_a = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(&mut rd_a), &mut line_a).unwrap();
+        assert!(line_a.contains(&format!("uid={}", target_a.uid)), "app-a: {line_a}");
+
+        // Negative control: same app_id/UID hits EAGAIN (errno 11).
+        let (pid_a2, mut rd_a2) = launch_probe(target_a_again, "try", None);
+        let mut out_a2 = String::new();
+        rd_a2.read_to_string(&mut out_a2).unwrap();
+        let mut st = 0;
+        unsafe { libc::waitpid(pid_a2, &mut st, 0) };
+        assert!(
+            out_a2.contains("fork=err errno=11"),
+            "expected EAGAIN for same UID, got: {out_a2}"
+        );
+
+        // Isolated app-b succeeds at fork and gets EPERM (errno 1) signaling app-a.
+        let (pid_b, mut rd_b) = launch_probe(target_b, "try", Some(pid_a));
+        let mut out_b = String::new();
+        rd_b.read_to_string(&mut out_b).unwrap();
+        unsafe { libc::waitpid(pid_b, &mut st, 0) };
+        assert!(
+            out_b.contains("fork=ok") && out_b.contains("kill_errno=1"),
+            "expected fork=ok and kill_errno=1 for isolated app-b, got: {out_b}"
+        );
+
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn unknown_or_refused_id_leaves_uid_map_unchanged() {
+        let d = dir("uid-map-unchanged");
+        let table_path = d.join("spawn.table");
+        put(&table_path, TABLE, 0o600);
+        let none = d.join("none");
+        let map_path = d.join("uids");
+        let mut called = false;
+        let unknown = AppId::parse(b"missing").unwrap();
+        assert_eq!(
+            prepare_plan(&table_path, &none, me(), me() + 1, &unknown, &TestFs, |_| {
+                called = true;
+                resolve_app_uid(&map_path, &unknown, me(), me() + 1)
+            }),
+            Err(err("unknown_id"))
+        );
+        assert!(!called);
+        assert!(!map_path.exists());
+
+        struct BadFs;
+        impl spawn_core::PathStat for BadFs {
+            fn lstat(&self, _path: &Path) -> std::io::Result<spawn_core::FileMeta> {
+                Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+            }
+        }
+        let a = AppId::parse(b"a").unwrap();
+        assert_eq!(
+            prepare_plan(&table_path, &none, me(), me() + 1, &a, &BadFs, |_| {
+                called = true;
+                resolve_app_uid(&map_path, &a, me(), me() + 1)
+            }),
+            Err(err("path_refused"))
+        );
+        assert!(!called);
+        assert!(!map_path.exists());
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -731,7 +1095,10 @@ mod tests {
         let plan = |id: &[u8]| {
             let id = spawn_core::AppId::parse(id).unwrap();
             prepare_plan(&image, &installed, me(), me() + 1, &id, &TestFs, |_| {
-                Some((me() + 2, me() + 2))
+                Ok(Target {
+                    uid: me() + 2,
+                    gid: me() + 2,
+                })
             })
             .map(|plan| plan.path)
         };
