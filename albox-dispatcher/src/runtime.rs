@@ -1,6 +1,12 @@
 //! Launcher startup orchestration and injectable control seams.
 use crate::ipc::AppControl;
 use crate::{Catalog, CatalogError};
+use albox_dispatcher_api::{
+    ActivateReply, AppStateData, AppStateEvent, AppStateGapEvent, DispatcherOp, DispatcherRequest,
+    DispatcherServer, IdentifyPidReply, LaunchReply, ParseError, ReloadReply, RequestContext,
+    ServiceError, SnapshotReply, SnapshotReplyAppsItem, SnapshotReplyCursor, StopReply,
+    SubscribeReply, SubscribeReplyCursor,
+};
 use albox_ipc::broker::DISPATCHER_ID;
 use albox_ipc::{
     recv_message, send_message, BusClient, Connection, Cursor, Deadline, Error as IpcError,
@@ -645,14 +651,39 @@ fn event_epoch() -> u64 {
     seed.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
+fn push_app_state<C, S>(state: &mut DispatcherState<C, S>, data: AppStateData) {
+    state
+        .events
+        .push(serde_json::to_value(data).expect("app_state data serializes"));
+}
+
 impl<C, S> DispatcherState<C, S> {
-    fn snapshot(&self) -> Value {
+    fn snapshot_reply(&self) -> SnapshotReply {
         let head = self.events.head();
-        json!({
-            "apps":self.catalog.list().map(|a| json!({"id":a.id,"name":a.name,"icon":a.icon})).collect::<Vec<_>>(),
-            "running":self.slots.iter().map(AppId::as_str).collect::<Vec<_>>(),
-            "cursor":{"epoch":head.epoch,"seq":head.seq},
-        })
+        SnapshotReply {
+            apps: self
+                .catalog
+                .list()
+                .map(|a| SnapshotReplyAppsItem {
+                    id: a.id.clone(),
+                    name: a.name.clone(),
+                    icon: a.icon.clone(),
+                })
+                .collect(),
+            running: self
+                .slots
+                .iter()
+                .map(|id| id.as_str().to_owned())
+                .collect(),
+            cursor: SnapshotReplyCursor {
+                epoch: head.epoch,
+                seq: head.seq,
+            },
+        }
+    }
+    #[cfg(test)]
+    fn snapshot(&self) -> Value {
+        serde_json::to_value(self.snapshot_reply()).expect("snapshot reply serializes")
     }
 }
 impl<C, S> DispatcherState<C, S> {
@@ -698,9 +729,9 @@ impl<C, S> Dispatcher<C, S> {
         if state.catalog != next {
             *self.catalog.write().map_err(|_| "catalog poisoned")? = next.clone();
             state.catalog = next;
-            state.events.push(json!({"type":"apps_changed"}));
+            push_app_state(&mut state, AppStateData::AppsChanged);
         }
-        Ok(json!({}))
+        serde_json::to_value(ReloadReply {}).map_err(|e| e.to_string())
     }
 }
 impl<C: ControlPeer, S: SpawnPeer> AppControl for Dispatcher<C, S> {
@@ -715,7 +746,10 @@ impl<C: ControlPeer, S: SpawnPeer> AppControl for Dispatcher<C, S> {
                     .ok_or("control_disconnected")?
                     .activate_app(id.as_str())?;
             }
-            return Ok(json!({"id":id.as_str()}));
+            return serde_json::to_value(LaunchReply {
+                id: id.as_str().to_owned(),
+            })
+            .map_err(|e| e.to_string());
         }
         let fd = state
             .control
@@ -727,9 +761,13 @@ impl<C: ControlPeer, S: SpawnPeer> AppControl for Dispatcher<C, S> {
         state.slot_pids.insert(id.clone(), pid);
         sync_live_launcher(&state);
         record_pid(&mut state, id, pid);
-        state
-            .events
-            .push(json!({"type":"started","id":id.as_str(),"pid":pid}));
+        push_app_state(
+            &mut state,
+            AppStateData::Started {
+                id: id.as_str().to_owned(),
+                pid: i64::from(pid),
+            },
+        );
         // The app did start, so a refusal here is not a failed launch.
         if let Some(Err(error)) = state
             .control
@@ -741,7 +779,10 @@ impl<C: ControlPeer, S: SpawnPeer> AppControl for Dispatcher<C, S> {
                 id.as_str()
             );
         }
-        Ok(json!({"id":id.as_str()}))
+        serde_json::to_value(LaunchReply {
+            id: id.as_str().to_owned(),
+        })
+        .map_err(|e| e.to_string())
     }
     fn stop(&mut self, id: &AppId) -> Result<Value, String> {
         let mut s = self.state.lock().map_err(|_| "dispatcher state poisoned")?;
@@ -755,11 +796,19 @@ impl<C: ControlPeer, S: SpawnPeer> AppControl for Dispatcher<C, S> {
             if let Some(pid) = s.slot_pids.remove(id) {
                 sync_live_launcher(&s);
                 s.pids.lock().unwrap().remove(&pid);
-                s.events
-                    .push(json!({"type":"stopped","id":id.as_str(),"pid":pid}));
+                push_app_state(
+                    &mut s,
+                    AppStateData::Stopped {
+                        id: id.as_str().to_owned(),
+                        pid: i64::from(pid),
+                    },
+                );
             }
         }
-        Ok(json!({"id":id.as_str()}))
+        serde_json::to_value(StopReply {
+            id: id.as_str().to_owned(),
+        })
+        .map_err(|e| e.to_string())
     }
     fn activate(&mut self, id: &AppId) -> Result<Value, String> {
         let mut s = self.state.lock().map_err(|_| "dispatcher state poisoned")?;
@@ -770,7 +819,10 @@ impl<C: ControlPeer, S: SpawnPeer> AppControl for Dispatcher<C, S> {
             .as_mut()
             .ok_or("control_disconnected")?
             .activate_app(id.as_str())?;
-        Ok(json!({"id":id.as_str()}))
+        serde_json::to_value(ActivateReply {
+            id: id.as_str().to_owned(),
+        })
+        .map_err(|e| e.to_string())
     }
     fn identify_pid(&mut self, pid: i32) -> Result<Value, String> {
         let mut p = self.pids.lock().map_err(|_| "pid table poisoned")?;
@@ -783,7 +835,11 @@ impl<C: ControlPeer, S: SpawnPeer> AppControl for Dispatcher<C, S> {
         if catalog.find(identity.app_id.as_str()).is_none() {
             return Err("unknown_pid".into());
         }
-        Ok(json!({"app_id":identity.app_id.as_str(),"start_time":identity.start_time}))
+        serde_json::to_value(IdentifyPidReply {
+            app_id: identity.app_id.as_str().to_owned(),
+            start_time: identity.start_time,
+        })
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -902,9 +958,13 @@ fn start_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
     state.slots.push(id.clone());
     state.slot_pids.insert(id.clone(), pid);
     record_pid(state, &id, pid);
-    state
-        .events
-        .push(json!({"type":"started","id":id.as_str(),"pid":pid}));
+    push_app_state(
+        state,
+        AppStateData::Started {
+            id: id.as_str().to_owned(),
+            pid: i64::from(pid),
+        },
+    );
     state.launcher = Some(RunningLauncher {
         id: id.clone(),
         pid,
@@ -955,9 +1015,13 @@ fn restart_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
     state.slots.push(id.clone());
     state.slot_pids.insert(id.clone(), pid);
     record_pid(state, &id, pid);
-    state
-        .events
-        .push(json!({"type":"started","id":id.as_str(),"pid":pid}));
+    push_app_state(
+        state,
+        AppStateData::Started {
+            id: id.as_str().to_owned(),
+            pid: i64::from(pid),
+        },
+    );
     state.launcher = Some(RunningLauncher {
         id: id.clone(),
         pid,
@@ -1035,7 +1099,14 @@ fn process_exited<C: ControlPeer, S: SpawnPeer, L: FnMut(&str)>(
             state.slot_pids.remove(&event.id);
             sync_live_launcher(state);
             state.slots.retain(|slot| slot != &event.id);
-            state.events.push(json!({"type":"exited","id":event.id.as_str(),"pid":event.pid,"status":event.status}));
+            push_app_state(
+                state,
+                AppStateData::Exited {
+                    id: event.id.as_str().to_owned(),
+                    pid: i64::from(event.pid),
+                    status: i64::from(event.status),
+                },
+            );
         }
         if state
             .launcher
@@ -1362,6 +1433,157 @@ fn launcher_authorized<C, S>(
         })
 }
 
+struct WorkerServer<'a, C, S> {
+    worker: &'a mut Dispatcher<C, S>,
+    subscriber: &'a mut Option<(String, Cursor)>,
+    app: bool,
+}
+
+impl<'a, C: ControlPeer, S: SpawnPeer> WorkerServer<'a, C, S> {
+    fn refused(msg: impl Into<String>) -> ServiceError {
+        ServiceError {
+            code: "refused".into(),
+            message: msg.into(),
+        }
+    }
+
+    fn denied() -> ServiceError {
+        ServiceError {
+            code: "permission_denied".into(),
+            message: "permission_denied".into(),
+        }
+    }
+
+    fn clone_catalog(&self) -> Result<Catalog, ServiceError> {
+        self.worker
+            .catalog
+            .read()
+            .map(|c| c.clone())
+            .map_err(|_| Self::refused("catalog poisoned"))
+    }
+
+    fn control_op<R: serde::de::DeserializeOwned>(
+        &mut self,
+        ctx: &RequestContext<'_>,
+        raw_id: &str,
+        make_req: impl FnOnce(AppId) -> crate::ipc::Request,
+    ) -> Result<R, ServiceError> {
+        let id = crate::ipc::parse_app_id(raw_id).map_err(|e| Self::refused(format!("{e:?}")))?;
+        if self.app && ctx.from == id.as_str() {
+            return Err(Self::refused("launcher_self_control"));
+        }
+        let catalog = self.clone_catalog()?;
+        let val = crate::ipc::handle(make_req(id), &catalog, self.worker).map_err(Self::refused)?;
+        serde_json::from_value(val).map_err(|e| Self::refused(e.to_string()))
+    }
+}
+
+impl<'a, C: ControlPeer, S: SpawnPeer> DispatcherServer for WorkerServer<'a, C, S> {
+    fn list(
+        &mut self,
+        _ctx: &RequestContext<'_>,
+        _req: albox_dispatcher_api::ListPayload,
+    ) -> Result<albox_dispatcher_api::ListReply, ServiceError> {
+        let catalog = self.clone_catalog()?;
+        let val = crate::ipc::handle(crate::ipc::Request::List, &catalog, self.worker)
+            .map_err(Self::refused)?;
+        serde_json::from_value(val).map_err(|e| Self::refused(e.to_string()))
+    }
+
+    fn snapshot(
+        &mut self,
+        _ctx: &RequestContext<'_>,
+        _req: albox_dispatcher_api::SnapshotPayload,
+    ) -> Result<SnapshotReply, ServiceError> {
+        self.worker
+            .state
+            .lock()
+            .map(|s| s.snapshot_reply())
+            .map_err(|_| Self::refused("state poisoned"))
+    }
+
+    fn subscribe(
+        &mut self,
+        ctx: &RequestContext<'_>,
+        p: albox_dispatcher_api::SubscribePayload,
+    ) -> Result<SubscribeReply, ServiceError> {
+        let cursor = Cursor {
+            epoch: p.epoch,
+            seq: p.seq,
+        };
+        let replay = self
+            .worker
+            .state
+            .lock()
+            .map_err(|_| Self::refused("state poisoned"))
+            .and_then(|state| {
+                state.events.since(cursor).map_err(|gap| ServiceError {
+                    code: "gap".into(),
+                    message: format!("gap epoch={} seq={}", gap.epoch, gap.seq),
+                })
+            });
+        match replay {
+            Ok(_) => {
+                *self.subscriber = Some((ctx.from.to_owned(), cursor));
+                Ok(SubscribeReply {
+                    cursor: SubscribeReplyCursor {
+                        epoch: cursor.epoch,
+                        seq: cursor.seq,
+                    },
+                })
+            }
+            Err(e) => {
+                *self.subscriber = None;
+                Err(e)
+            }
+        }
+    }
+
+    fn launch(
+        &mut self,
+        ctx: &RequestContext<'_>,
+        p: albox_dispatcher_api::LaunchPayload,
+    ) -> Result<LaunchReply, ServiceError> {
+        self.control_op(ctx, &p.id, crate::ipc::Request::Launch)
+    }
+
+    fn stop(
+        &mut self,
+        ctx: &RequestContext<'_>,
+        p: albox_dispatcher_api::StopPayload,
+    ) -> Result<StopReply, ServiceError> {
+        self.control_op(ctx, &p.id, crate::ipc::Request::Stop)
+    }
+
+    fn activate(
+        &mut self,
+        ctx: &RequestContext<'_>,
+        p: albox_dispatcher_api::ActivatePayload,
+    ) -> Result<ActivateReply, ServiceError> {
+        self.control_op(ctx, &p.id, crate::ipc::Request::Activate)
+    }
+
+    fn reload(
+        &mut self,
+        ctx: &RequestContext<'_>,
+        _req: albox_dispatcher_api::ReloadPayload,
+    ) -> Result<ReloadReply, ServiceError> {
+        if ctx.from != "root" {
+            return Err(Self::denied());
+        }
+        let val = self.worker.reload().map_err(Self::refused)?;
+        serde_json::from_value(val).map_err(|e| Self::refused(e.to_string()))
+    }
+
+    fn identify_pid(
+        &mut self,
+        _ctx: &RequestContext<'_>,
+        _req: albox_dispatcher_api::IdentifyPidPayload,
+    ) -> Result<IdentifyPidReply, ServiceError> {
+        Err(Self::denied())
+    }
+}
+
 // The worker and the tests share this result-to-log path: success is logged
 // only after the actual peer operation acknowledges it.
 fn execute_worker_request<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
@@ -1373,7 +1595,7 @@ fn execute_worker_request<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
 ) -> Result<Value, String> {
     let received = Instant::now();
     let from = req.from.as_deref().unwrap_or("");
-    let parsed = crate::ipc::parse_request(&req);
+    let parsed = albox_dispatcher_api::parse_request(req);
     let app = from.starts_with("com.albox.app.");
     let authorized = !app || launcher_authorized(&worker.state, registry, from);
     if app && !authorized {
@@ -1383,53 +1605,24 @@ fn execute_worker_request<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
         Err("permission_denied".into())
     } else {
         match parsed {
-            Ok(crate::ipc::Request::Snapshot) => {
-                let state = worker
-                    .state
-                    .lock()
-                    .map_err(|_| "state poisoned".to_string());
-                state.map(|state| state.snapshot())
+            Ok(parsed_req) => {
+                let ctx = RequestContext {
+                    from,
+                    msg_id: req.id,
+                };
+                let mut server = WorkerServer {
+                    worker,
+                    subscriber,
+                    app,
+                };
+                albox_dispatcher_api::dispatch_parsed(&mut server, &ctx, parsed_req)
+                    .map_err(|e| e.message)
             }
-            Ok(crate::ipc::Request::Subscribe(cursor)) => {
-                let replay = worker
-                    .state
-                    .lock()
-                    .map_err(|_| "state poisoned".to_string())
-                    .and_then(|state| {
-                        state
-                            .events
-                            .since(cursor)
-                            .map_err(|gap| format!("gap epoch={} seq={}", gap.epoch, gap.seq))
-                    });
-                match replay {
-                    Ok(_) => {
-                        *subscriber = Some((from.to_owned(), cursor));
-                        Ok(json!({"cursor":{"epoch":cursor.epoch,"seq":cursor.seq}}))
-                    }
-                    Err(e) => {
-                        *subscriber = None;
-                        Err(e)
-                    }
-                }
-            }
-            Ok(crate::ipc::Request::IdentifyPid(_)) => Err("permission_denied".into()),
-            Ok(crate::ipc::Request::Reload) if from != "root" => Err("permission_denied".into()),
-            Ok(crate::ipc::Request::Reload) => worker.reload(),
-            Ok(
-                crate::ipc::Request::Launch(ref id)
-                | crate::ipc::Request::Stop(ref id)
-                | crate::ipc::Request::Activate(ref id),
-            ) if app && from == id.as_str() => Err("launcher_self_control".into()),
-            Ok(request) => {
-                let catalog = worker.catalog.read().ok().map(|catalog| catalog.clone());
-                catalog
-                    .ok_or_else(|| "catalog poisoned".to_string())
-                    .and_then(|catalog| crate::ipc::handle(request, &catalog, worker))
-            }
-            Err(e) => Err(format!("{e:?}")),
+            Err(ParseError::UnknownOp) => Err("UnknownOp".into()),
+            Err(ParseError::BadRequest(_)) => Err("BadRequest".into()),
         }
     };
-    if let Some(line) = request_log(&req, result.is_ok()) {
+    if let Some(line) = request_log(req, result.is_ok()) {
         on_log(&line);
     }
     if let Some(id) = reject_id(req) {
@@ -1462,17 +1655,9 @@ fn live_launcher_hint_matches(live_launcher: &Mutex<Option<AppId>>, from: &str) 
 }
 
 fn safe_op(op: &str) -> &'static str {
-    match op {
-        "list" => "list",
-        "snapshot" => "snapshot",
-        "subscribe" => "subscribe",
-        "launch" => "launch",
-        "stop" => "stop",
-        "activate" => "activate",
-        "reload" => "reload",
-        "identify_pid" => "identify_pid",
-        _ => "other",
-    }
+    DispatcherOp::parse(op)
+        .map(DispatcherOp::as_str)
+        .unwrap_or("other")
 }
 
 fn reject_id(req: &Message) -> Option<AppId> {
@@ -1642,16 +1827,25 @@ where
                         for event in events {
                             // A successful write is not a delivery acknowledgement. On disconnect
                             // the client must resume from its own saved cursor.
-                            let sent = worker_bus
-                                .lock()
+                            let sent = serde_json::from_value::<AppStateData>(event.data.clone())
                                 .ok()
-                                .and_then(|mut b| {
-                                    b.send_event(
-                                        id,
-                                        "app_state",
-                                        serde_json::to_value(&event).ok()?,
-                                    )
-                                    .ok()
+                                .and_then(|data| {
+                                    let wire_event = AppStateEvent {
+                                        epoch: event.epoch,
+                                        seq: event.seq,
+                                        data,
+                                    };
+                                    worker_bus
+                                        .lock()
+                                        .ok()
+                                        .and_then(|mut b| {
+                                            albox_dispatcher_api::send_app_state(
+                                                &mut b,
+                                                id,
+                                                &wire_event,
+                                            )
+                                            .ok()
+                                        })
                                 })
                                 .is_some();
                             if !sent {
@@ -1668,10 +1862,13 @@ where
                         if let Ok(state) = worker.state.lock() {
                             let head = state.events.head();
                             if let Ok(mut b) = worker_bus.lock() {
-                                let _ = b.send_event(
+                                let _ = albox_dispatcher_api::send_app_state_gap(
+                                    &mut b,
                                     id,
-                                    "app_state_gap",
-                                    json!({"epoch":head.epoch,"seq":head.seq}),
+                                    &AppStateGapEvent {
+                                        epoch: head.epoch,
+                                        seq: head.seq,
+                                    },
                                 );
                             }
                         }
@@ -1690,7 +1887,7 @@ where
         match result {
             Ok(req) if req.kind == Kind::Request => {
                 let from = req.from.as_deref().unwrap_or("");
-                if req.op == "identify_pid" {
+                if DispatcherOp::parse(&req.op) == Some(DispatcherOp::IdentifyPid) {
                     if from != albox_ipc::broker::BROKER_ID {
                         let _ = bus.lock().unwrap().reply_error(
                             &req,
@@ -1705,12 +1902,14 @@ where
                         catalog: dispatcher.catalog.clone(),
                         scan,
                     };
-                    let ans = crate::ipc::parse_request(&req)
-                        .map_err(|e| format!("{e:?}"))
-                        .and_then(|r| match r {
-                            crate::ipc::Request::IdentifyPid(pid) => d.identify_pid(pid),
-                            _ => Err("bad_request".into()),
-                        });
+                    let ans = match albox_dispatcher_api::parse_request(&req) {
+                        Err(ParseError::UnknownOp) => Err("UnknownOp".into()),
+                        Err(ParseError::BadRequest(_)) => Err("BadRequest".into()),
+                        Ok(DispatcherRequest::IdentifyPid(p)) => crate::ipc::parse_pid(p.pid)
+                            .map_err(|e| format!("{e:?}"))
+                            .and_then(|pid| d.identify_pid(pid)),
+                        Ok(_) => Err("bad_request".into()),
+                    };
                     let mut b = bus.lock().unwrap();
                     match ans {
                         Ok(v) => b.reply(&req, v).map_err(|e| e.to_string())?,
@@ -3825,9 +4024,13 @@ mod tests {
         let head = state.events.head();
         let mut cursor = head;
         for i in 0..130 {
-            let event = state
-                .events
-                .push(json!({"type":"started","id":"com.albox.app.launcher","pid":i}));
+            let event = state.events.push(
+                serde_json::to_value(AppStateData::Started {
+                    id: "com.albox.app.launcher".into(),
+                    pid: i,
+                })
+                .unwrap(),
+            );
             if i < 2 {
                 cursor.apply(&event).unwrap();
             }
@@ -3838,9 +4041,14 @@ mod tests {
         for event in &replay {
             cursor.apply(event).unwrap();
         }
-        let offline = state
-            .events
-            .push(json!({"type":"exited","id":"com.albox.app.launcher","status":0}));
+        let offline = state.events.push(
+            serde_json::to_value(AppStateData::Exited {
+                id: "com.albox.app.launcher".into(),
+                pid: 0,
+                status: 0,
+            })
+            .unwrap(),
+        );
         for event in state.events.since(cursor).unwrap() {
             cursor.apply(&event).unwrap();
         }
@@ -5005,5 +5213,346 @@ mod tests {
         });
         assert!(!called);
         assert!(!dir.join("dispatcher.log").exists());
+    }
+
+    #[test]
+    fn dispatcher_wire_contract_raw_json() {
+        use albox_ipc::BusClient;
+
+        fn sorted_keys(v: &Value) -> Vec<String> {
+            let mut keys: Vec<String> = v
+                .as_object()
+                .expect("expected json object")
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort();
+            keys
+        }
+
+        fn send_req(
+            bus: &mut BusClient,
+            to: &str,
+            op: &str,
+            payload: Value,
+        ) -> Result<Message, IpcError> {
+            bus.request(to, op, payload, Duration::from_secs(2))
+        }
+
+        fn assert_err(
+            reply: Result<Message, IpcError>,
+            expected_code: &str,
+            expected_msg_prefix: &str,
+        ) {
+            match reply {
+                Err(IpcError::Remote { code, message }) => {
+                    assert_eq!(code, expected_code, "unexpected error code");
+                    assert!(
+                        message.starts_with(expected_msg_prefix),
+                        "expected message starting with {expected_msg_prefix:?}, got {message:?}"
+                    );
+                }
+                other => panic!(
+                    "expected Remote error {expected_code}/{expected_msg_prefix}, got {other:?}"
+                ),
+            }
+        }
+
+        let fixture = broker_fixture(0);
+        let cat_both = catalog_for_ids(&["com.albox.app.launcher", "com.albox.app.second"]);
+        let cat_arc = Arc::new(cat_both.clone());
+        let self_pid = std::process::id() as i32;
+        let spawn = FakeSpawn {
+            pid_override: Some(self_pid),
+            ..Default::default()
+        };
+        let state = Arc::new(Mutex::new(DispatcherState::new(cat_both, spawn)));
+        let start_time = read_proc_starttime(self_pid).expect("proc starttime");
+        {
+            let mut s = state.lock().unwrap();
+            s.control = Some(FakeControl {
+                fail_mint: false,
+                fail_error: None,
+                calls: vec![],
+                ready: VecDeque::new(),
+                poll_count: None,
+                recorder: None,
+            });
+            s.pids.lock().unwrap().insert(
+                self_pid,
+                PidIdentity {
+                    app_id: AppId::parse(b"com.albox.app.launcher").unwrap(),
+                    start_time,
+                },
+            );
+            let mut reg = FakeRegistry {
+                values: VecDeque::new(),
+                calls: 0,
+            };
+            start_launcher_state(&mut s, &mut reg, Duration::from_secs(1), Duration::from_secs(1))
+                .expect("start launcher");
+        }
+
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let disp_bus = connect_bus(&fixture.socket, Duration::from_secs(2)).expect("disp bus");
+        let disp_stop = stop_flag.clone();
+        let disp = Dispatcher {
+            state: state.clone(),
+            pids: state.lock().unwrap().pids.clone(),
+            catalog: Arc::new(RwLock::new((*cat_arc).clone())),
+            scan: || Ok(catalog_for_ids(&["com.albox.app.launcher", "com.albox.app.second"])),
+        };
+        let server = std::thread::spawn(move || serve_bus(disp_bus, disp, disp_stop));
+
+        let reg_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reg_launcher = Arc::new(Mutex::new("com.albox.app.launcher".to_owned()));
+        let reg_thread = {
+            let socket = fixture.socket.clone();
+            let stop = reg_stop.clone();
+            let value = reg_launcher.clone();
+            std::thread::spawn(move || {
+                let mut peer = BusClient::connect(
+                    &socket,
+                    "com.albox.system.registry",
+                    Duration::from_secs(2),
+                )
+                .expect("registry connect");
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    match peer.recv(Duration::from_millis(80)) {
+                        Ok(req) if req.kind == Kind::Request && req.op == "get" => {
+                            let val = value.lock().unwrap().clone();
+                            let _ = peer.reply(&req, json!({"value": val}));
+                        }
+                        Err(IpcError::Timeout) => (),
+                        Err(_) => break,
+                        _ => (),
+                    }
+                }
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+
+        let mut launcher = BusClient::connect(
+            &fixture.socket,
+            "com.albox.app.launcher",
+            Duration::from_secs(2),
+        )
+        .expect("launcher connect");
+
+        {
+            let mut d = Dispatcher::new(state.clone(), cat_arc.clone());
+            let ident = d.identify_pid(self_pid).expect("identify_pid");
+            assert_eq!(sorted_keys(&ident), vec!["app_id", "start_time"]);
+        }
+
+        let mut root = BusClient::connect(&fixture.socket, "root", Duration::from_secs(2))
+            .expect("root bus");
+
+        let list_msg = send_req(&mut root, DISPATCHER_ID, "list", json!({})).expect("list");
+        assert_eq!(list_msg.kind, Kind::Reply, "{list_msg:?}");
+        assert_eq!(sorted_keys(&list_msg.payload), vec!["apps"]);
+        for app in list_msg.payload["apps"].as_array().unwrap() {
+            assert_eq!(sorted_keys(app), vec!["icon", "id", "name"]);
+        }
+
+        let snap_msg = send_req(&mut root, DISPATCHER_ID, "snapshot", json!({})).expect("snapshot");
+        assert_eq!(snap_msg.kind, Kind::Reply, "{snap_msg:?}");
+        assert_eq!(sorted_keys(&snap_msg.payload), vec!["apps", "cursor", "running"]);
+        assert_eq!(sorted_keys(&snap_msg.payload["cursor"]), vec!["epoch", "seq"]);
+        let cursor = snap_msg.payload["cursor"].clone();
+
+        let sub_msg = launcher
+            .request(DISPATCHER_ID, "subscribe", cursor.clone(), Duration::from_secs(2))
+            .expect("subscribe");
+        assert_eq!(sub_msg.kind, Kind::Reply, "{sub_msg:?}");
+        assert_eq!(sorted_keys(&sub_msg.payload), vec!["cursor"]);
+        assert_eq!(sorted_keys(&sub_msg.payload["cursor"]), vec!["epoch", "seq"]);
+
+        for (op, payload) in [
+            ("list", json!({"extra": true})),
+            ("list", json!(["x"])),
+            ("list", json!(null)),
+            ("list", json!(1)),
+            ("snapshot", json!({"extra": true})),
+            ("snapshot", json!([])),
+            ("subscribe", json!({"epoch": 1, "seq": 0, "extra": true})),
+            ("launch", json!({"id": "com.albox.app.second", "extra": true})),
+            ("launch", json!(["com.albox.app.second"])),
+            ("stop", json!({"id": "../bad"})),
+            ("activate", json!({"id": ""})),
+            ("reload", json!({"extra": true})),
+        ] {
+            let reply = send_req(&mut root, DISPATCHER_ID, op, payload);
+            assert_err(reply, "refused", "BadRequest");
+        }
+        let unk = send_req(&mut root, DISPATCHER_ID, "no_such_op", json!({}));
+        assert_err(unk, "refused", "UnknownOp");
+
+        assert_err(
+            send_req(&mut root, DISPATCHER_ID, "identify_pid", json!({"pid": 1})),
+            "permission_denied",
+            "permission_denied",
+        );
+        assert_err(
+            launcher.request(DISPATCHER_ID, "identify_pid", json!({"pid": 1}), Duration::from_secs(2)),
+            "permission_denied",
+            "permission_denied",
+        );
+        assert_err(
+            launcher.request(DISPATCHER_ID, "reload", json!({}), Duration::from_secs(2)),
+            "permission_denied",
+            "permission_denied",
+        );
+        for op in ["launch", "stop", "activate"] {
+            assert_err(
+                launcher.request(
+                    DISPATCHER_ID,
+                    op,
+                    json!({"id": "com.albox.app.launcher"}),
+                    Duration::from_secs(2),
+                ),
+                "refused",
+                "launcher_self_control",
+            );
+        }
+        for bad_pid in [0i64, -1i64, 2147483648i64] {
+            let mut m = Message::new(Kind::Request, 1, "identify_pid", json!({"pid": bad_pid}));
+            m.from = Some(albox_ipc::broker::BROKER_ID.into());
+            assert_eq!(crate::ipc::parse_request(&m), Err(crate::ipc::Refusal::BadRequest));
+        }
+
+        let launch_msg = send_req(
+            &mut root,
+            DISPATCHER_ID,
+            "launch",
+            json!({"id": "com.albox.app.second"}),
+        )
+        .expect("launch");
+        assert_eq!(launch_msg.kind, Kind::Reply, "{launch_msg:?}");
+        assert_eq!(sorted_keys(&launch_msg.payload), vec!["id"]);
+
+        let activate_msg = send_req(
+            &mut root,
+            DISPATCHER_ID,
+            "activate",
+            json!({"id": "com.albox.app.second"}),
+        )
+        .expect("activate");
+        assert_eq!(activate_msg.kind, Kind::Reply, "{activate_msg:?}");
+        assert_eq!(sorted_keys(&activate_msg.payload), vec!["id"]);
+
+        let stop_msg = send_req(
+            &mut root,
+            DISPATCHER_ID,
+            "stop",
+            json!({"id": "com.albox.app.second"}),
+        )
+        .expect("stop");
+        assert_eq!(stop_msg.kind, Kind::Reply, "{stop_msg:?}");
+        assert_eq!(sorted_keys(&stop_msg.payload), vec!["id"]);
+
+        let started_ev = launcher.recv(Duration::from_secs(2)).expect("started event");
+        assert_eq!(started_ev.kind, Kind::Event);
+        assert_eq!(started_ev.op, "app_state");
+        assert_eq!(sorted_keys(&started_ev.payload), vec!["data", "epoch", "seq"]);
+        assert_eq!(sorted_keys(&started_ev.payload["data"]), vec!["id", "pid", "type"]);
+        assert_eq!(started_ev.payload["data"]["type"], "started");
+
+        let stopped_ev = launcher.recv(Duration::from_secs(2)).expect("stopped event");
+        assert_eq!(stopped_ev.kind, Kind::Event);
+        assert_eq!(stopped_ev.op, "app_state");
+        assert_eq!(sorted_keys(&stopped_ev.payload), vec!["data", "epoch", "seq"]);
+        assert_eq!(sorted_keys(&stopped_ev.payload["data"]), vec!["id", "pid", "type"]);
+        assert_eq!(stopped_ev.payload["data"]["type"], "stopped");
+
+        {
+            let mut s = state.lock().unwrap();
+            let ev_data = json!({"type": "exited", "id": "com.albox.app.second", "pid": 42, "status": 0});
+            s.events.push(ev_data);
+        }
+        let exited_ev = launcher.recv(Duration::from_secs(2)).expect("exited event");
+        assert_eq!(exited_ev.kind, Kind::Event);
+        assert_eq!(exited_ev.op, "app_state");
+        assert_eq!(sorted_keys(&exited_ev.payload), vec!["data", "epoch", "seq"]);
+        assert_eq!(
+            sorted_keys(&exited_ev.payload["data"]),
+            vec!["id", "pid", "status", "type"]
+        );
+        assert_eq!(exited_ev.payload["data"]["type"], "exited");
+
+        let reload_msg = send_req(&mut root, DISPATCHER_ID, "reload", json!({})).expect("reload");
+        assert_eq!(reload_msg.kind, Kind::Reply, "{reload_msg:?}");
+        assert_eq!(sorted_keys(&reload_msg.payload), Vec::<String>::new());
+
+        {
+            let mut s = state.lock().unwrap();
+            for i in 0..140 {
+                let ev_data = json!({"type": "started", "id": "com.albox.app.second", "pid": i});
+                s.events.push(ev_data);
+            }
+        }
+        let gap_ev = loop {
+            let ev = launcher.recv(Duration::from_secs(2)).expect("gap event");
+            if ev.op == "app_state_gap" {
+                break ev;
+            }
+        };
+        assert_eq!(sorted_keys(&gap_ev.payload), vec!["epoch", "seq"]);
+
+        let gap_reply = launcher.request(DISPATCHER_ID, "subscribe", cursor, Duration::from_secs(2));
+        assert_err(gap_reply, "gap", "gap ");
+
+        let head_cursor = send_req(&mut root, DISPATCHER_ID, "snapshot", json!({}))
+            .expect("head snapshot")
+            .payload["cursor"]
+            .clone();
+        let resub = launcher
+            .request(DISPATCHER_ID, "subscribe", head_cursor, Duration::from_secs(2))
+            .expect("resub");
+        assert_eq!(resub.kind, Kind::Reply, "{resub:?}");
+        *reg_launcher.lock().unwrap() = "com.albox.app.other".to_owned();
+        let denied_reply =
+            launcher.request(DISPATCHER_ID, "no_such_op", json!({}), Duration::from_secs(2));
+        assert_err(denied_reply, "permission_denied", "permission_denied");
+        {
+            let mut s = state.lock().unwrap();
+            let ev_data = json!({"type": "apps_changed"});
+            s.events.push(ev_data);
+        }
+        assert!(
+            launcher.recv(Duration::from_millis(120)).is_err(),
+            "revoked launcher must not receive app_state before re-subscribe"
+        );
+
+        reg_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = reg_thread.join();
+        stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&fixture.root);
+        println!("DISPATCHER_INTERFACE_CONTRACT PASS");
+    }
+
+    #[test]
+    fn unknown_op_with_null_payload_returns_unknown_op() {
+        let (cat_arc, state) = dispatcher_state(FakeSpawn::default());
+        let cat = Arc::new(RwLock::new((*cat_arc).clone()));
+        let mut reg = FakeRegistry {
+            values: VecDeque::new(),
+            calls: 0,
+        };
+        let mut worker = Dispatcher {
+            state,
+            pids: Arc::new(Mutex::new(HashMap::new())),
+            catalog: cat,
+            scan: || Ok(catalog()),
+        };
+        let mut subscriber = None;
+        let mut req = Message::new(Kind::Request, 1, "no_such_op", json!(null));
+        req.from = Some("root".into());
+        assert_eq!(
+            execute_worker_request(&req, &mut worker, &mut reg, &mut subscriber, &mut |_| {})
+                .unwrap_err(),
+            "UnknownOp"
+        );
     }
 }

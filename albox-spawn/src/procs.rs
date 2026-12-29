@@ -367,7 +367,7 @@ pub(crate) mod tests {
         );
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].pid, 10);
-        assert!(p.is_full() == false);
+        assert!(!p.is_full());
         assert_eq!(
             os.sent.iter().map(|s| s.1).collect::<Vec<_>>(),
             [10, 11, 11]

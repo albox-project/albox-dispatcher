@@ -1,0 +1,14 @@
+[package]
+name = "albox-dispatcher-api"
+version = "0.1.0"
+edition = "2021"
+license = "Unlicense"
+publish = false
+
+[dependencies]
+albox-ipc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+albox-ipc-codegen.workspace = true

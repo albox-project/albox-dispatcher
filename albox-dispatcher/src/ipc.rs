@@ -1,7 +1,8 @@
 //! Strict request parsing and dispatcher operation seams.
 use crate::Catalog;
+use albox_dispatcher_api::{DispatcherRequest, ListReply, ListReplyAppsItem, ParseError};
 use albox_ipc::Message;
-use serde_json::{json, Value};
+use serde_json::Value;
 use spawn_core::AppId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,55 +24,36 @@ pub enum Refusal {
     UnknownApp,
 }
 
+pub(crate) fn parse_app_id(raw: &str) -> Result<AppId, Refusal> {
+    AppId::parse(raw.as_bytes()).map_err(|_| Refusal::BadRequest)
+}
+
+pub(crate) fn parse_pid(raw: i64) -> Result<i32, Refusal> {
+    if raw <= 0 || raw > i32::MAX as i64 {
+        Err(Refusal::BadRequest)
+    } else {
+        Ok(raw as i32)
+    }
+}
+
 /// Parse a request, rejecting every extra field so clients cannot override commands.
 pub fn parse_request(message: &Message) -> Result<Request, Refusal> {
-    let object = message.payload.as_object().ok_or(Refusal::BadRequest)?;
-    match message.op.as_str() {
-        "list" if object.is_empty() => Ok(Request::List),
-        "snapshot" if object.is_empty() => Ok(Request::Snapshot),
-        "reload" if object.is_empty() => Ok(Request::Reload),
-        "subscribe" if object.len() == 2 => {
-            let epoch = object
-                .get("epoch")
-                .and_then(Value::as_u64)
-                .ok_or(Refusal::BadRequest)?;
-            let seq = object
-                .get("seq")
-                .and_then(Value::as_u64)
-                .ok_or(Refusal::BadRequest)?;
-            Ok(Request::Subscribe(albox_ipc::Cursor { epoch, seq }))
-        }
-        "launch" | "stop" | "activate" => {
-            if object.len() != 1 {
-                return Err(Refusal::BadRequest);
-            }
-            let id = object
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or(Refusal::BadRequest)?;
-            let id = AppId::parse(id.as_bytes()).map_err(|_| Refusal::BadRequest)?;
-            match message.op.as_str() {
-                "launch" => Ok(Request::Launch(id)),
-                "stop" => Ok(Request::Stop(id)),
-                "activate" => Ok(Request::Activate(id)),
-                _ => Err(Refusal::UnknownOp),
-            }
-        }
-        "identify_pid" => {
-            if object.len() != 1 {
-                return Err(Refusal::BadRequest);
-            }
-            let pid = object
-                .get("pid")
-                .and_then(Value::as_i64)
-                .ok_or(Refusal::BadRequest)?;
-            if pid <= 0 || pid > i32::MAX as i64 {
-                return Err(Refusal::BadRequest);
-            }
-            Ok(Request::IdentifyPid(pid as i32))
-        }
-        "list" | "snapshot" | "reload" | "subscribe" => Err(Refusal::BadRequest),
-        _ => Err(Refusal::UnknownOp),
+    let parsed = albox_dispatcher_api::parse_request(message).map_err(|err| match err {
+        ParseError::UnknownOp => Refusal::UnknownOp,
+        ParseError::BadRequest(_) => Refusal::BadRequest,
+    })?;
+    match parsed {
+        DispatcherRequest::List(_) => Ok(Request::List),
+        DispatcherRequest::Snapshot(_) => Ok(Request::Snapshot),
+        DispatcherRequest::Subscribe(p) => Ok(Request::Subscribe(albox_ipc::Cursor {
+            epoch: p.epoch,
+            seq: p.seq,
+        })),
+        DispatcherRequest::Launch(p) => parse_app_id(&p.id).map(Request::Launch),
+        DispatcherRequest::Stop(p) => parse_app_id(&p.id).map(Request::Stop),
+        DispatcherRequest::Activate(p) => parse_app_id(&p.id).map(Request::Activate),
+        DispatcherRequest::Reload(_) => Ok(Request::Reload),
+        DispatcherRequest::IdentifyPid(p) => parse_pid(p.pid).map(Request::IdentifyPid),
     }
 }
 
@@ -92,9 +74,19 @@ pub fn handle(
     match request {
         Request::Snapshot | Request::Subscribe(_) => Err("subscription requires broker".into()),
         Request::Reload => Err("reload requires broker".into()),
-        Request::List => Ok(
-            json!({"apps": catalog.list().map(|a| json!({"id":a.id,"name":a.name,"icon":a.icon})).collect::<Vec<_>>()}),
-        ),
+        Request::List => {
+            let reply = ListReply {
+                apps: catalog
+                    .list()
+                    .map(|a| ListReplyAppsItem {
+                        id: a.id.clone(),
+                        name: a.name.clone(),
+                        icon: a.icon.clone(),
+                    })
+                    .collect(),
+            };
+            serde_json::to_value(reply).map_err(|e| e.to_string())
+        }
         Request::Launch(id) => {
             known(catalog, &id)?;
             control.launch(&id)
@@ -121,6 +113,7 @@ fn known(catalog: &Catalog, id: &AppId) -> Result<(), String> {
 mod tests {
     use super::*;
     use albox_ipc::Kind;
+    use serde_json::json;
     fn msg(op: &str, value: Value) -> Message {
         Message::new(Kind::Request, 1, op, value)
     }

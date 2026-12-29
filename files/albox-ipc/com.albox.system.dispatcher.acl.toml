@@ -1,0 +1,18 @@
+schema = 1
+service = "com.albox.system.dispatcher"
+
+[requests]
+list = ["root", "com.albox.system.*", "com.albox.app.*"]
+snapshot = ["root", "com.albox.system.*", "com.albox.app.*"]
+subscribe = ["root", "com.albox.system.*", "com.albox.app.*"]
+launch = ["root", "com.albox.system.*", "com.albox.app.*"]
+stop = ["root", "com.albox.system.*", "com.albox.app.*"]
+activate = ["root", "com.albox.system.*", "com.albox.app.*"]
+reload = ["root"]
+identify_pid = ["com.albox.system.ipc-broker"]
+
+[events.app_state]
+to = ["root", "com.albox.system.*", "com.albox.app.*"]
+
+[events.app_state_gap]
+to = ["root", "com.albox.system.*", "com.albox.app.*"]

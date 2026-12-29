@@ -6,12 +6,24 @@ version = 4
 name = "albox-dispatcher"
 version = "0.1.0"
 dependencies = [
+ "albox-dispatcher-api",
  "albox-ipc",
+ "albox-ipc-codegen",
  "libc",
  "serde",
  "serde_json",
  "spawn-core",
  "toml",
+]
+
+[[package]]
+name = "albox-dispatcher-api"
+version = "0.1.0"
+dependencies = [
+ "albox-ipc",
+ "albox-ipc-codegen",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -23,6 +35,16 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "albox-ipc-codegen"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4647255ec6ffae0d0c28f8165a6934704a142903eaecfff697bc48f18186710"
+dependencies = [
+ "serde",
  "toml",
 ]
 

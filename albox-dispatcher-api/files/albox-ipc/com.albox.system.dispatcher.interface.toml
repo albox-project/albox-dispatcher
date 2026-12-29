@@ -1,0 +1,100 @@
+schema = 1
+service = "com.albox.system.dispatcher"
+version = 1
+
+[requests.list]
+strict_request = true
+errors = ["permission_denied", "refused"]
+
+[requests.list.payload]
+
+[requests.list.reply]
+apps = { type = "array", items = { type = "object", fields = { id = { type = "string" }, name = { type = "string" }, icon = { type = "string" } } } }
+
+[requests.snapshot]
+strict_request = true
+errors = ["permission_denied", "refused"]
+
+[requests.snapshot.payload]
+
+[requests.snapshot.reply]
+apps = { type = "array", items = { type = "object", fields = { id = { type = "string" }, name = { type = "string" }, icon = { type = "string" } } } }
+running = { type = "array", items = "string" }
+cursor = { type = "object", fields = { epoch = { type = "uint" }, seq = { type = "uint" } } }
+
+[requests.subscribe]
+strict_request = true
+errors = ["permission_denied", "gap", "refused"]
+
+[requests.subscribe.payload]
+epoch = { type = "uint" }
+seq = { type = "uint" }
+
+[requests.subscribe.reply]
+cursor = { type = "object", fields = { epoch = { type = "uint" }, seq = { type = "uint" } } }
+
+[requests.launch]
+strict_request = true
+errors = ["permission_denied", "refused"]
+
+[requests.launch.payload]
+id = { type = "string" }
+
+[requests.launch.reply]
+id = { type = "string" }
+
+[requests.stop]
+strict_request = true
+errors = ["permission_denied", "refused"]
+
+[requests.stop.payload]
+id = { type = "string" }
+
+[requests.stop.reply]
+id = { type = "string" }
+
+[requests.activate]
+strict_request = true
+errors = ["permission_denied", "refused"]
+
+[requests.activate.payload]
+id = { type = "string" }
+
+[requests.activate.reply]
+id = { type = "string" }
+
+[requests.reload]
+strict_request = true
+errors = ["permission_denied", "refused"]
+
+[requests.reload.payload]
+
+[requests.reload.reply]
+
+[requests.identify_pid]
+strict_request = true
+errors = ["permission_denied", "refused"]
+
+[requests.identify_pid.payload]
+pid = { type = "int" }
+
+[requests.identify_pid.reply]
+app_id = { type = "string" }
+start_time = { type = "uint" }
+
+[events.app_state]
+subscribed_via = "subscribe"
+wrapped = true
+
+[events.app_state.payload]
+epoch = { type = "uint" }
+seq = { type = "uint" }
+data = { type = "object", discriminator = "type", variants = { started = { id = { type = "string" }, pid = { type = "int" } }, stopped = { id = { type = "string" }, pid = { type = "int" } }, exited = { id = { type = "string" }, pid = { type = "int" }, status = { type = "int" } }, apps_changed = {} } }
+
+[events.app_state_gap]
+subscribed_via = "subscribe"
+wrapped = false
+
+[events.app_state_gap.payload]
+epoch = { type = "uint" }
+seq = { type = "uint" }
