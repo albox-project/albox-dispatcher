@@ -233,9 +233,6 @@ fn log_late_reply(message: &Message) {
 fn is_fatal_connect_error(err: &IpcError) -> bool {
     matches!(err, IpcError::PathTooLong)
 }
-fn next_reconnect_delay(current: Duration, max: Duration) -> Duration {
-    current.saturating_mul(2).min(max)
-}
 fn map_registry_error(e: IpcError) -> String {
     match e {
         IpcError::Timeout => "registry_unavailable".to_string(),
@@ -309,13 +306,6 @@ impl Bus {
     fn current_gen(&self) -> Option<u64> {
         let inner = self.0.lock().ok()?;
         inner.client.is_connected().then(|| inner.client.generation())
-    }
-    fn disconnect_if_gen(&self, expected: u64) {
-        if let Ok(mut inner) = self.0.lock() {
-            if inner.client.is_connected() && inner.client.generation() == expected {
-                inner.client.disconnect();
-            }
-        }
     }
     fn ensure_connected_step(&self) -> ReconnectStep {
         let mut inner = match self.0.lock() {
@@ -5992,20 +5982,6 @@ mod tests {
 
     #[test]
     fn bus_reconnect_backoff_and_stale_generation_guards() {
-        let mut d = BUS_RECONNECT_INITIAL;
-        let expected = [
-            Duration::from_millis(200),
-            Duration::from_millis(400),
-            Duration::from_millis(800),
-            Duration::from_millis(1600),
-            Duration::from_secs(2),
-            Duration::from_secs(2),
-        ];
-        for exp in expected {
-            d = next_reconnect_delay(d, BUS_RECONNECT_MAX);
-            assert_eq!(d, exp);
-        }
-
         assert!(is_fatal_connect_error(&IpcError::PathTooLong));
         assert!(!is_fatal_connect_error(&IpcError::UnexpectedPeerUid {
             expected: 1,
@@ -6062,7 +6038,7 @@ mod tests {
         let bus = connect_bus(&socket, BUS_WAIT, uid).unwrap();
         let old_gen = bus.current_gen().unwrap();
         broker1.shutdown();
-        bus.disconnect_if_gen(old_gen);
+        bus.0.lock().unwrap().client.disconnect();
         assert!(!bus.is_connected());
 
         let broker2 = start_broker(&socket, &ids);
@@ -6075,7 +6051,6 @@ mod tests {
             }
         };
         assert_ne!(new_gen, old_gen);
-        bus.disconnect_if_gen(old_gen);
         assert!(bus.is_connected());
         assert_eq!(bus.current_gen(), Some(new_gen));
 
