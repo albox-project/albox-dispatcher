@@ -28,10 +28,11 @@ dependencies = [
 
 [[package]]
 name = "albox-ipc"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d39740c0e0fb41b7d5424000c8d499e1d327855236bd5d06d8705c54e64a15c"
+checksum = "3a5315a121ed649dec6edc63aad490b1b1150aa1763dbe32b6b0c158b8953bfc"
 dependencies = [
+ "albox-ipc-codegen",
  "libc",
  "serde",
  "serde_json",

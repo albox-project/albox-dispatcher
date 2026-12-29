@@ -55,7 +55,17 @@ fn main() {
             std::process::exit(1)
         }
     };
-    let bus = match runtime::connect_bus(&bus_path, runtime::BUS_WAIT) {
+    let broker_uid = match albox_ipc::broker::read_broker_uid(
+        albox_ipc::broker::BROKER_UID_FILE,
+        0,
+    ) {
+        Ok(uid) => uid,
+        Err(e) => {
+            eprintln!("DISPATCHER_BUS_UNAVAILABLE {e}");
+            std::process::exit(1);
+        }
+    };
+    let bus = match runtime::connect_bus(&bus_path, runtime::BUS_WAIT, broker_uid) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("DISPATCHER_BUS_UNAVAILABLE {e}");

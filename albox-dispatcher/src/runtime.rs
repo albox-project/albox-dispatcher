@@ -223,8 +223,8 @@ fn log_late_reply(message: &Message) {
 }
 
 pub type Bus = Arc<Mutex<BusClient>>;
-pub fn connect_bus(path: &Path, wait: Duration) -> Result<Bus, String> {
-    BusClient::connect(path, DISPATCHER_ID, wait)
+pub fn connect_bus(path: &Path, wait: Duration, expected_uid: u32) -> Result<Bus, String> {
+    BusClient::connect(path, DISPATCHER_ID, wait, expected_uid)
         .map(|b| Arc::new(Mutex::new(b)))
         .map_err(|e| e.to_string())
 }
@@ -1985,6 +1985,11 @@ mod tests {
     use std::collections::VecDeque;
     use std::os::unix::net::UnixStream;
 
+    fn connect(path: &Path, id: &str, wait: Duration) -> Result<BusClient, IpcError> {
+        // SAFETY: geteuid has no preconditions.
+        BusClient::connect(path, id, wait, unsafe { libc::geteuid() })
+    }
+
     fn catalog() -> Catalog {
         catalog_for_id("com.albox.app.launcher")
     }
@@ -2178,7 +2183,7 @@ mod tests {
             std::env::temp_dir().join(format!("no-dispatcher-broker-{}.sock", std::process::id()));
         assert_eq!(BUS_WAIT, Duration::from_secs(10));
         let start = Instant::now();
-        assert!(connect_bus(&path, Duration::from_secs(1)).is_err());
+        assert!(connect_bus(&path, Duration::from_secs(1), unsafe { libc::geteuid() }).is_err());
         assert!(start.elapsed() >= Duration::from_millis(800));
         assert!(start.elapsed() < Duration::from_secs(2));
     }
@@ -3394,7 +3399,7 @@ mod tests {
         catalog: Arc<Catalog>,
         state: SharedState<FakeControl, FakeSpawn>,
     ) -> (Bus, std::thread::JoinHandle<Result<(), String>>) {
-        let bus = connect_bus(socket, Duration::from_secs(1)).unwrap();
+        let bus = connect_bus(socket, Duration::from_secs(1), unsafe { libc::geteuid() }).unwrap();
         let th_bus = bus.clone();
         let d = Dispatcher::new(state, catalog);
         let handle = std::thread::spawn(move || {
@@ -3409,7 +3414,6 @@ mod tests {
 
     #[test]
     fn registry_wait_and_late_bind_use_broker_transport() {
-        use albox_ipc::BusClient;
         let fixture = broker_fixture(0);
         let (catalog, state) = dispatcher_state(FakeSpawn::default());
         let pid = std::process::id() as i32;
@@ -3449,7 +3453,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
             let started = Instant::now();
-            let _client = BusClient::connect(
+            let _client = connect(
                 &app_socket,
                 "com.albox.app.launcher",
                 Duration::from_secs(1),
@@ -3491,7 +3495,7 @@ mod tests {
         let root_socket = fixture.socket.clone();
         std::thread::spawn(move || {
             let mut root =
-                BusClient::connect(&root_socket, "root", Duration::from_secs(1)).unwrap();
+                connect(&root_socket, "root", Duration::from_secs(1)).unwrap();
             let result = root.request(DISPATCHER_ID, "list", json!({}), Duration::from_secs(15));
             root_tx.send(result).unwrap();
         });
@@ -3507,7 +3511,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
             .is_ok());
-        let mut late_registry = BusClient::connect(
+        let mut late_registry = connect(
             &fixture.socket,
             "com.albox.system.registry",
             Duration::from_secs(1),
@@ -3529,7 +3533,6 @@ mod tests {
 
     #[test]
     fn registry_late_bind_broker_spawns_once() {
-        use albox_ipc::BusClient;
         let fixture = broker_fixture(0);
         let (catalog, state) = dispatcher_state(FakeSpawn::default());
         let (bus, server) = run_dispatcher_bus(&fixture.socket, catalog, state.clone());
@@ -3537,7 +3540,7 @@ mod tests {
         let fake = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(5));
             let mut client =
-                BusClient::connect(&socket, "com.albox.system.registry", Duration::from_secs(1))
+                connect(&socket, "com.albox.system.registry", Duration::from_secs(1))
                     .unwrap();
             let req = client.recv(Duration::from_secs(5)).unwrap();
             assert_eq!(req.op, "get");
@@ -3621,7 +3624,6 @@ mod tests {
 
     #[test]
     fn full_worker_channel_replies_busy_over_bus() {
-        use albox_ipc::BusClient;
         let count = 22;
         let fixture = broker_fixture(count);
         let (catalog, state) = dispatcher_state(FakeSpawn {
@@ -3636,7 +3638,7 @@ mod tests {
             let gate = gate.clone();
             workers.push(std::thread::spawn(move || {
                 let id = format!("com.albox.system.probe-{i}");
-                let mut client = BusClient::connect(&socket, &id, Duration::from_secs(2)).unwrap();
+                let mut client = connect(&socket, &id, Duration::from_secs(2)).unwrap();
                 gate.wait();
                 client.request(
                     DISPATCHER_ID,
@@ -4065,7 +4067,7 @@ mod tests {
         use std::io::Read;
         let mut go = [0];
         std::io::stdin().read_exact(&mut go).unwrap();
-        let mut app = BusClient::connect(
+        let mut app = connect(
             Path::new(&socket),
             "com.albox.app.second",
             Duration::from_secs(3),
@@ -4090,7 +4092,7 @@ mod tests {
 
     #[test]
     fn launcher_dispatcher_only_broker_integration() {
-        use albox_ipc::{BusClient, Event};
+        use albox_ipc::Event;
         use std::sync::atomic::{AtomicBool, Ordering};
         let fixture = broker_fixture(0);
         let launcher = "com.albox.app.launcher";
@@ -4110,7 +4112,12 @@ mod tests {
             poll_count: None,
             recorder: None,
         });
-        let bus = connect_bus(&fixture.socket, Duration::from_secs(1)).unwrap();
+        let bus = connect_bus(
+            &fixture.socket,
+            Duration::from_secs(1),
+            unsafe { libc::geteuid() },
+        )
+        .unwrap();
         let closed = Arc::new(AtomicBool::new(false));
         let server = {
             let bus = bus.clone();
@@ -4126,7 +4133,7 @@ mod tests {
             let stop = registry_stop.clone();
             let value = registry_value.clone();
             std::thread::spawn(move || {
-                let mut peer = BusClient::connect(
+                let mut peer = connect(
                     &socket,
                     "com.albox.system.registry",
                     Duration::from_secs(1),
@@ -4158,8 +4165,8 @@ mod tests {
             .unwrap();
         }
         let mut app =
-            BusClient::connect(&fixture.socket, launcher, Duration::from_secs(2)).unwrap();
-        assert!(BusClient::connect(&fixture.socket, other, Duration::from_secs(2)).is_err());
+            connect(&fixture.socket, launcher, Duration::from_secs(2)).unwrap();
+        assert!(connect(&fixture.socket, other, Duration::from_secs(2)).is_err());
         let timeout = Duration::from_secs(2);
         assert!(
             app.request(DISPATCHER_ID, "list", json!({}), timeout)
@@ -4259,7 +4266,7 @@ mod tests {
             process_exited(&mut s, &mut |_| {}).unwrap();
         }
         let mut reconnected =
-            BusClient::connect(&fixture.socket, launcher, Duration::from_secs(2)).unwrap();
+            connect(&fixture.socket, launcher, Duration::from_secs(2)).unwrap();
         reconnected
             .request(
                 DISPATCHER_ID,
@@ -4296,10 +4303,7 @@ mod tests {
 
     #[test]
     fn broker_bus_client_and_identify_policy() {
-        use albox_ipc::{
-            broker::{Broker, BrokerConfig},
-            BusClient,
-        };
+        use albox_ipc::broker::{Broker, BrokerConfig};
         let tmp =
             std::env::temp_dir().join(format!("dispatcher-broker-test-{}", std::process::id()));
         let ids = tmp.join("ids");
@@ -4355,12 +4359,12 @@ mod tests {
             },
         );
         let dispatch = Dispatcher::new(state.clone(), catalog.clone());
-        let bus = connect_bus(&socket, Duration::from_secs(1)).unwrap();
+        let bus = connect_bus(&socket, Duration::from_secs(1), unsafe { libc::geteuid() }).unwrap();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop2 = stop.clone();
         let bus2 = bus.clone();
         let server = std::thread::spawn(move || serve_bus(bus2, dispatch, stop2));
-        let mut root = BusClient::connect(&socket, "root", Duration::from_secs(1)).unwrap();
+        let mut root = connect(&socket, "root", Duration::from_secs(1)).unwrap();
         assert!(root
             .request(DISPATCHER_ID, "list", json!({}), Duration::from_secs(1))
             .is_ok());
@@ -4373,7 +4377,7 @@ mod tests {
             )
             .is_err());
         let mut probe =
-            BusClient::connect(&socket, "com.albox.system.probe", Duration::from_secs(1)).unwrap();
+            connect(&socket, "com.albox.system.probe", Duration::from_secs(1)).unwrap();
         assert!(probe
             .request(DISPATCHER_ID, "list", json!({}), Duration::from_secs(1))
             .is_ok());
@@ -4396,7 +4400,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         let verify_started = Instant::now();
         let mut app =
-            BusClient::connect(&socket, "com.albox.app.launcher", Duration::from_secs(1)).unwrap();
+            connect(&socket, "com.albox.app.launcher", Duration::from_secs(1)).unwrap();
         assert!(verify_started.elapsed() < Duration::from_secs(1));
         assert!(
             matches!(app.request(DISPATCHER_ID,"launch",json!({"id":"com.albox.app.launcher"}),Duration::from_secs(1)),Err(IpcError::Remote{ref code,..}) if code=="permission_denied")
@@ -4405,7 +4409,7 @@ mod tests {
         let socket2 = socket.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let registry = std::thread::spawn(move || {
-            let mut client = BusClient::connect(
+            let mut client = connect(
                 &socket2,
                 "com.albox.system.registry",
                 Duration::from_secs(1),
@@ -4452,7 +4456,6 @@ mod tests {
 
     #[test]
     fn live_launcher_admitted_under_held_state_lock() {
-        use albox_ipc::BusClient;
         use std::sync::atomic::AtomicBool;
         let fixture = broker_fixture(2);
         let launcher = "com.albox.app.launcher";
@@ -4477,7 +4480,7 @@ mod tests {
         let reg_stop = Arc::new(AtomicBool::new(false));
         let reg_stop_t = reg_stop.clone();
         let registry = std::thread::spawn(move || {
-            let mut client = BusClient::connect(
+            let mut client = connect(
                 &reg_socket,
                 "com.albox.system.registry",
                 Duration::from_secs(2),
@@ -4496,7 +4499,12 @@ mod tests {
         });
         reg_ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        let bus = connect_bus(&fixture.socket, Duration::from_secs(2)).unwrap();
+        let bus = connect_bus(
+            &fixture.socket,
+            Duration::from_secs(2),
+            unsafe { libc::geteuid() },
+        )
+        .unwrap();
         let mut ipc_registry = IpcRegistry::new(bus.clone());
         let id = start_launcher_state(
             &mut state.lock().unwrap(),
@@ -4541,7 +4549,7 @@ mod tests {
 
         let (locked_tx, locked_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let mut ready_client = BusClient::connect(
+        let mut ready_client = connect(
             &fixture.socket,
             "com.albox.system.probe-0",
             Duration::from_secs(2),
@@ -4568,7 +4576,7 @@ mod tests {
         let client_socket = fixture.socket.clone();
         let client = std::thread::spawn(move || {
             let mut app =
-                BusClient::connect(&client_socket, launcher, Duration::from_secs(2)).unwrap();
+                connect(&client_socket, launcher, Duration::from_secs(2)).unwrap();
             app.request(
                 DISPATCHER_ID,
                 "launch",
@@ -4626,7 +4634,12 @@ mod tests {
         let spawn = FakeSpawn::default();
         let state: SharedState<FakeControl, FakeSpawn> =
             Arc::new(Mutex::new(DispatcherState::new((*catalog).clone(), spawn)));
-        let bus = connect_bus(&fixture.socket, Duration::from_secs(2)).unwrap();
+        let bus = connect_bus(
+            &fixture.socket,
+            Duration::from_secs(2),
+            unsafe { libc::geteuid() },
+        )
+        .unwrap();
         let reader_logs = Arc::new(Mutex::new(Vec::<String>::new()));
         let ingress = Arc::new(Mutex::new(Vec::<(String, String, &'static str)>::new()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -4653,7 +4666,7 @@ mod tests {
 
         let (locked_tx, locked_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let mut ready_client = BusClient::connect(
+        let mut ready_client = connect(
             &fixture.socket,
             "com.albox.system.probe-0",
             Duration::from_secs(2),
@@ -4731,7 +4744,6 @@ mod tests {
 
     #[test]
     fn full_worker_channel_logs_queue_full_reject() {
-        use albox_ipc::BusClient;
         use std::sync::atomic::AtomicBool;
         struct GateSpawn {
             entered: Mutex<Option<mpsc::Sender<()>>>,
@@ -4774,7 +4786,12 @@ mod tests {
             poll_count: None,
             recorder: None,
         });
-        let bus = connect_bus(&fixture.socket, Duration::from_secs(2)).unwrap();
+        let bus = connect_bus(
+            &fixture.socket,
+            Duration::from_secs(2),
+            unsafe { libc::geteuid() },
+        )
+        .unwrap();
         let reader_logs = Arc::new(Mutex::new(Vec::<String>::new()));
         let (ingress_tx, ingress_rx) = mpsc::channel::<(String, String, &'static str)>();
         let stop = Arc::new(AtomicBool::new(false));
@@ -4799,7 +4816,7 @@ mod tests {
         let s0 = fixture.socket.clone();
         handles.push(std::thread::spawn(move || {
             let mut client =
-                BusClient::connect(&s0, "com.albox.system.probe-0", Duration::from_secs(2))
+                connect(&s0, "com.albox.system.probe-0", Duration::from_secs(2))
                     .unwrap();
             let _ = client.request(
                 DISPATCHER_ID,
@@ -4823,7 +4840,7 @@ mod tests {
             let socket = fixture.socket.clone();
             handles.push(std::thread::spawn(move || {
                 let id = format!("com.albox.system.probe-{i}");
-                let mut client = BusClient::connect(&socket, &id, Duration::from_secs(2)).unwrap();
+                let mut client = connect(&socket, &id, Duration::from_secs(2)).unwrap();
                 let _ = client.request(
                     DISPATCHER_ID,
                     "launch",
@@ -4840,7 +4857,7 @@ mod tests {
         // The 18th caller must deterministically hit queue_full while the worker is gated.
         let rejected_id = "com.albox.system.probe-17";
         let mut overflow =
-            BusClient::connect(&fixture.socket, rejected_id, Duration::from_secs(2)).unwrap();
+            connect(&fixture.socket, rejected_id, Duration::from_secs(2)).unwrap();
         let res = overflow.request(
             DISPATCHER_ID,
             "launch",
@@ -5294,7 +5311,12 @@ mod tests {
         }
 
         let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let disp_bus = connect_bus(&fixture.socket, Duration::from_secs(2)).expect("disp bus");
+        let disp_bus = connect_bus(
+            &fixture.socket,
+            Duration::from_secs(2),
+            unsafe { libc::geteuid() },
+        )
+        .expect("disp bus");
         let disp_stop = stop_flag.clone();
         let disp = Dispatcher {
             state: state.clone(),
@@ -5311,7 +5333,7 @@ mod tests {
             let stop = reg_stop.clone();
             let value = reg_launcher.clone();
             std::thread::spawn(move || {
-                let mut peer = BusClient::connect(
+                let mut peer = connect(
                     &socket,
                     "com.albox.system.registry",
                     Duration::from_secs(2),
@@ -5332,7 +5354,7 @@ mod tests {
         };
         std::thread::sleep(Duration::from_millis(50));
 
-        let mut launcher = BusClient::connect(
+        let mut launcher = connect(
             &fixture.socket,
             "com.albox.app.launcher",
             Duration::from_secs(2),
@@ -5345,7 +5367,7 @@ mod tests {
             assert_eq!(sorted_keys(&ident), vec!["app_id", "start_time"]);
         }
 
-        let mut root = BusClient::connect(&fixture.socket, "root", Duration::from_secs(2))
+        let mut root = connect(&fixture.socket, "root", Duration::from_secs(2))
             .expect("root bus");
 
         let list_msg = send_req(&mut root, DISPATCHER_ID, "list", json!({})).expect("list");
@@ -5554,5 +5576,26 @@ mod tests {
                 .unwrap_err(),
             "UnknownOp"
         );
+    }
+
+    #[test]
+    fn connect_bus_rejects_unexpected_broker_uid() {
+        let fixture = broker_fixture(0);
+        let wrong_uid = unsafe { libc::geteuid() }.wrapping_add(1);
+        let start = Instant::now();
+        let err = connect_bus(&fixture.socket, Duration::from_secs(5), wrong_uid)
+            .err()
+            .expect("expected peer uid mismatch");
+        let elapsed = start.elapsed();
+        assert!(
+            err.contains("unexpected peer uid"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected immediate fail-closed error, took {elapsed:?}"
+        );
+        fixture.broker.shutdown();
+        let _ = std::fs::remove_dir_all(&fixture.root);
     }
 }
