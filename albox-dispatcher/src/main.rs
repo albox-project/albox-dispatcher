@@ -79,14 +79,12 @@ fn main() {
     )));
     let server_state = state.clone();
     let server_catalog = catalog.clone();
-    let bus_closed = Arc::new(AtomicBool::new(false));
-    let flag = bus_closed.clone();
+    let bus_stop = Arc::new(AtomicBool::new(false));
+    let server_stop = bus_stop.clone();
     let server_bus = bus.clone();
-    std::thread::spawn(move || {
+    let bus_thread = std::thread::spawn(move || {
         let dispatcher = runtime::Dispatcher::new(server_state, server_catalog);
-        let res = runtime::serve_bus(server_bus, dispatcher, Arc::new(AtomicBool::new(false)));
-        eprintln!("DISPATCHER_BUS_CLOSED {}", res.unwrap_err());
-        flag.store(true, Ordering::SeqCst);
+        let _ = runtime::serve_bus_reconnecting(server_bus, dispatcher, server_stop);
     });
     let mut registry = IpcRegistry::new(bus);
     runtime::run(
@@ -95,11 +93,10 @@ fn main() {
         &mut registry,
         registry_budget,
         spawn_timeout,
-        || STOP.load(Ordering::SeqCst) || bus_closed.load(Ordering::SeqCst),
+        || STOP.load(Ordering::SeqCst),
     );
-    if bus_closed.load(Ordering::SeqCst) {
-        std::process::exit(1)
-    }
+    bus_stop.store(true, Ordering::SeqCst);
+    let _ = bus_thread.join();
 }
 
 fn env_path(name: &str, fallback: &str) -> PathBuf {

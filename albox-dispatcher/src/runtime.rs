@@ -8,9 +8,12 @@ use albox_dispatcher_api::{
     SubscribeReply, SubscribeReplyCursor,
 };
 use albox_ipc::broker::DISPATCHER_ID;
+#[cfg(test)]
+use albox_ipc::BusClient;
 use albox_ipc::{
-    recv_message, send_message, BusClient, Connection, Cursor, Deadline, Error as IpcError,
-    EventLog, Kind, Message, Received, MAX_REPLY_LEN, MAX_REQUEST_LEN,
+    recv_message, send_message, ConnectState, Connection, Cursor, Deadline,
+    Error as IpcError, EventLog, Kind, Message, Received, ReconnectPolicy, ReconnectingBus,
+    MAX_REPLY_LEN, MAX_REQUEST_LEN,
 };
 use serde_json::{json, Value};
 use spawn_core::AppId;
@@ -25,6 +28,11 @@ pub const CONTROL_SOCKET: &str = "/run/albox-compositor/control.sock";
 pub const BUS_SOCKET: &str = "/run/albox/ipc-broker.sock";
 pub const SPAWN_SOCKET: &str = "/run/albox-spawn/spawn.sock";
 pub const BUS_WAIT: Duration = Duration::from_secs(10);
+pub const BUS_RECONNECT_INITIAL: Duration = Duration::from_millis(100);
+pub const BUS_RECONNECT_MAX: Duration = Duration::from_secs(2);
+const BUS_RECONNECT_SLICE: Duration = Duration::from_millis(25);
+const BUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+const BUS_CLOSED_RESTART_DELAY: Duration = Duration::from_secs(1);
 pub const REGISTRY_BUDGET: Duration = Duration::from_secs(10);
 pub const SPAWN_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -222,11 +230,230 @@ fn log_late_reply(message: &Message) {
     );
 }
 
-pub type Bus = Arc<Mutex<BusClient>>;
+fn is_fatal_connect_error(err: &IpcError) -> bool {
+    matches!(err, IpcError::PathTooLong)
+}
+fn next_reconnect_delay(current: Duration, max: Duration) -> Duration {
+    current.saturating_mul(2).min(max)
+}
+fn map_registry_error(e: IpcError) -> String {
+    match e {
+        IpcError::Timeout => "registry_unavailable".to_string(),
+        IpcError::Closed => "bus_closed".to_string(),
+        IpcError::Remote { code, .. } if code == "target_unavailable" => {
+            "registry_unavailable".to_string()
+        }
+        IpcError::Remote { code, .. } => code,
+        other => {
+            eprintln!("DISPATCHER_BUS_REGISTRY_ERROR {other}");
+            "bus_closed".to_string()
+        }
+    }
+}
+fn sleep_interruptible(duration: Duration, stop: &std::sync::atomic::AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(BUS_RECONNECT_SLICE));
+    }
+    false
+}
+fn reconnect_policy() -> ReconnectPolicy {
+    ReconnectPolicy {
+        initial_delay: BUS_RECONNECT_INITIAL,
+        max_delay: BUS_RECONNECT_MAX,
+        connect_timeout: BUS_CONNECT_TIMEOUT,
+    }
+}
+
+struct BusInner {
+    client: ReconnectingBus,
+    max_delay: Duration,
+}
+#[derive(Clone)]
+pub struct Bus(Arc<Mutex<BusInner>>);
+enum BusSendError {
+    Stale,
+    Transport(IpcError),
+}
+enum ReconnectStep {
+    Connected { state: ConnectState, generation: u64 },
+    Backoff(Duration),
+    Retry { err: IpcError, wait: Duration, uid_mismatch: bool },
+    Fatal(String),
+}
+impl Bus {
+    #[cfg(test)]
+    fn disconnected(path: impl AsRef<Path>, expected_uid: u32) -> Self {
+        Self::disconnected_with_policy(path, expected_uid, reconnect_policy())
+    }
+    #[cfg(test)]
+    fn disconnected_with_policy(
+        path: impl AsRef<Path>,
+        expected_uid: u32,
+        policy: ReconnectPolicy,
+    ) -> Self {
+        let max_delay = policy.max_delay;
+        let client = ReconnectingBus::new(path, DISPATCHER_ID, expected_uid, policy);
+        Self(Arc::new(Mutex::new(BusInner { client, max_delay })))
+    }
+    fn is_connected(&self) -> bool {
+        self.0
+            .lock()
+            .map(|inner| inner.client.is_connected())
+            .unwrap_or(false)
+    }
+    fn current_gen(&self) -> Option<u64> {
+        let inner = self.0.lock().ok()?;
+        inner.client.is_connected().then(|| inner.client.generation())
+    }
+    fn disconnect_if_gen(&self, expected: u64) {
+        if let Ok(mut inner) = self.0.lock() {
+            if inner.client.is_connected() && inner.client.generation() == expected {
+                inner.client.disconnect();
+            }
+        }
+    }
+    fn ensure_connected_step(&self) -> ReconnectStep {
+        let mut inner = match self.0.lock() {
+            Ok(g) => g,
+            Err(_) => return ReconnectStep::Fatal("bus poisoned".into()),
+        };
+        match inner.client.ensure_connected() {
+            Ok(ConnectState::Backoff(rem)) => ReconnectStep::Backoff(rem),
+            Ok(state) => ReconnectStep::Connected {
+                state,
+                generation: inner.client.generation(),
+            },
+            Err(err) if is_fatal_connect_error(&err) => ReconnectStep::Fatal(err.to_string()),
+            Err(err @ IpcError::UnexpectedPeerUid { .. }) => ReconnectStep::Retry {
+                err,
+                wait: inner.max_delay,
+                uid_mismatch: true,
+            },
+            Err(err) => {
+                let wait = inner.client.retry_after().unwrap_or(inner.max_delay);
+                ReconnectStep::Retry {
+                    err,
+                    wait,
+                    uid_mismatch: false,
+                }
+            }
+        }
+    }
+    fn recv_for_gen(&self, expected: u64, timeout: Duration) -> Result<Message, IpcError> {
+        let mut inner = self.0.lock().map_err(|_| IpcError::Closed)?;
+        if !inner.client.is_connected() || inner.client.generation() != expected {
+            return Err(IpcError::Closed);
+        }
+        let (_msg_gen, msg) = inner.client.recv(timeout)?;
+        Ok(msg)
+    }
+    fn reply_for_gen(
+        &self,
+        expected: u64,
+        req: &Message,
+        payload: Value,
+    ) -> Result<(), BusSendError> {
+        let mut inner = self
+            .0
+            .lock()
+            .map_err(|_| BusSendError::Transport(IpcError::Closed))?;
+        if !inner.client.is_connected() || inner.client.generation() != expected {
+            return Err(BusSendError::Stale);
+        }
+        inner
+            .client
+            .reply(expected, req, payload)
+            .map_err(BusSendError::Transport)
+    }
+    fn reply_error_for_gen(
+        &self,
+        expected: u64,
+        req: &Message,
+        code: &str,
+        msg: &str,
+    ) -> Result<(), BusSendError> {
+        let mut inner = self
+            .0
+            .lock()
+            .map_err(|_| BusSendError::Transport(IpcError::Closed))?;
+        if !inner.client.is_connected() || inner.client.generation() != expected {
+            return Err(BusSendError::Stale);
+        }
+        inner
+            .client
+            .reply_error(expected, req, code, msg)
+            .map_err(BusSendError::Transport)
+    }
+    fn send_event_for_gen(
+        &self,
+        expected: u64,
+        to: &str,
+        op: &str,
+        payload: Value,
+    ) -> Result<(), BusSendError> {
+        let mut inner = self
+            .0
+            .lock()
+            .map_err(|_| BusSendError::Transport(IpcError::Closed))?;
+        if !inner.client.is_connected() || inner.client.generation() != expected {
+            return Err(BusSendError::Stale);
+        }
+        inner
+            .client
+            .send_event(to, op, payload)
+            .map_err(BusSendError::Transport)
+    }
+    fn request_for_registry(&self, timeout: Duration) -> Result<Message, IpcError> {
+        let mut inner = self.0.lock().map_err(|_| IpcError::Closed)?;
+        if !inner.client.is_connected() {
+            return Err(IpcError::Closed);
+        }
+        inner.client.request(
+            "com.albox.system.registry",
+            "get",
+            json!({"key":"system.boot.launcher_app_id"}),
+            timeout,
+        )
+    }
+}
 pub fn connect_bus(path: &Path, wait: Duration, expected_uid: u32) -> Result<Bus, String> {
-    BusClient::connect(path, DISPATCHER_ID, wait, expected_uid)
-        .map(|b| Arc::new(Mutex::new(b)))
-        .map_err(|e| e.to_string())
+    let policy = reconnect_policy();
+    let max_delay = policy.max_delay;
+    let mut client = ReconnectingBus::new(path, DISPATCHER_ID, expected_uid, policy);
+    let deadline = Instant::now() + wait;
+    let mut last = IpcError::Closed;
+    while Instant::now() < deadline {
+        match client.ensure_connected() {
+            Ok(
+                ConnectState::Connected
+                | ConnectState::Reconnected
+                | ConnectState::AlreadyConnected,
+            ) => return Ok(Bus(Arc::new(Mutex::new(BusInner { client, max_delay })))),
+            Err(e @ (IpcError::UnexpectedPeerUid { .. } | IpcError::PathTooLong)) => {
+                return Err(e.to_string());
+            }
+            Ok(ConnectState::Backoff(rem)) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if !left.is_zero() {
+                    std::thread::sleep(rem.min(left));
+                }
+            }
+            Err(e) => {
+                let step = client.retry_after().unwrap_or(max_delay);
+                last = e;
+                let left = deadline.saturating_duration_since(Instant::now());
+                if !left.is_zero() {
+                    std::thread::sleep(step.min(left));
+                }
+            }
+        }
+    }
+    Err(last.to_string())
 }
 pub struct IpcRegistry {
     pub bus: Bus,
@@ -238,23 +465,10 @@ impl IpcRegistry {
 }
 impl RegistryPeer for IpcRegistry {
     fn launcher_id(&mut self) -> Result<String, String> {
-        let mut bus = self.bus.lock().map_err(|_| "bus poisoned")?;
-        let reply = bus
-            .request(
-                "com.albox.system.registry",
-                "get",
-                json!({"key":"system.boot.launcher_app_id"}),
-                REGISTRY_TRY,
-            )
-            .map_err(|e| match e {
-                IpcError::Timeout => "registry_unavailable".to_string(),
-                IpcError::Closed => "bus_closed".to_string(),
-                IpcError::Remote { code, .. } if code == "target_unavailable" => {
-                    "registry_unavailable".to_string()
-                }
-                IpcError::Remote { code, .. } => code,
-                other => other.to_string(),
-            })?;
+        let reply = self
+            .bus
+            .request_for_registry(REGISTRY_TRY)
+            .map_err(map_registry_error)?;
         reply
             .payload
             .get("value")
@@ -1159,6 +1373,10 @@ where
             state.restart_at = Some(Instant::now() + LAUNCHER_BACKOFF[0]);
             return true;
         }
+        if failure.reason == "bus_closed" {
+            state.restart_at = Some(Instant::now() + BUS_CLOSED_RESTART_DELAY);
+            return true;
+        }
         if let Some(control) = state.control.as_mut() {
             let _ = control.show_error(&failure.reason);
         }
@@ -1252,7 +1470,9 @@ pub fn run_until<C, S, R, F, Stop, Log>(
                     if failure.control_timeout() {
                         break;
                     }
-                    if let Some(control) = guard.control.as_mut() {
+                    if failure.reason == "bus_closed" && guard.supervisor.enabled() {
+                        guard.restart_at = Some(Instant::now() + BUS_CLOSED_RESTART_DELAY);
+                    } else if let Some(control) = guard.control.as_mut() {
                         let _ = control.show_error(&failure.reason);
                     }
                 }
@@ -1736,6 +1956,97 @@ where
     )
 }
 
+/// Serve broker requests in a reconnect loop until `stop` or a fatal error.
+pub fn serve_bus_reconnecting<C, S>(
+    bus: Bus,
+    dispatcher: Dispatcher<C, S>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), String>
+where
+    C: ControlPeer + Send + 'static,
+    S: SpawnPeer + Send + 'static,
+{
+    serve_bus_reconnecting_with_hooks(bus, dispatcher, stop, |line| eprintln!("{line}"))
+}
+
+fn serve_bus_reconnecting_with_hooks<C, S>(
+    bus: Bus,
+    dispatcher: Dispatcher<C, S>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    mut on_log: impl FnMut(&str) + Send + 'static,
+) -> Result<(), String>
+where
+    C: ControlPeer + Send + 'static,
+    S: SpawnPeer + Send + 'static,
+{
+    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        if !bus.is_connected() {
+            match bus.ensure_connected_step() {
+                ReconnectStep::Connected { state, generation } => {
+                    if state != ConnectState::AlreadyConnected {
+                        on_log(&format!("DISPATCHER_BUS_RECONNECTED generation={generation}"));
+                    }
+                }
+                ReconnectStep::Backoff(rem) => {
+                    if !sleep_interruptible(rem, &stop) {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                ReconnectStep::Retry {
+                    err,
+                    wait,
+                    uid_mismatch,
+                } => {
+                    if uid_mismatch {
+                        on_log(&format!(
+                            "DISPATCHER_BUS_RECONNECT_UID_MISMATCH delay_ms={} {err}",
+                            wait.as_millis()
+                        ));
+                    } else {
+                        on_log(&format!(
+                            "DISPATCHER_BUS_RECONNECT_FAILED delay_ms={} {err}",
+                            wait.as_millis()
+                        ));
+                    }
+                    if !sleep_interruptible(wait, &stop) {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                ReconnectStep::Fatal(err) => {
+                    on_log(&format!("DISPATCHER_BUS_RECONNECT_FATAL {err}"));
+                    return Err(format!("bus fatal: {err}"));
+                }
+            }
+        }
+        let session_dispatcher = Dispatcher {
+            state: dispatcher.state.clone(),
+            pids: dispatcher.pids.clone(),
+            catalog: dispatcher.catalog.clone(),
+            scan: dispatcher.scan,
+        };
+        match serve_bus_with_hooks(
+            bus.clone(),
+            session_dispatcher,
+            stop.clone(),
+            |line| eprintln!("{line}"),
+            |line| eprintln!("{line}"),
+            |_, _, _| {},
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err) if !err.starts_with("bus closed:") => {
+                on_log(&format!("DISPATCHER_BUS_SERVE_FATAL {err}"));
+                return Err(err);
+            }
+            Err(err) => {
+                on_log(&format!("DISPATCHER_BUS_CLOSED {err} reconnecting=true"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn serve_bus_with_hooks<C, S>(
     bus: Bus,
     dispatcher: Dispatcher<C, S>,
@@ -1748,6 +2059,9 @@ where
     C: ControlPeer + Send + 'static,
     S: SpawnPeer + Send + 'static,
 {
+    let Some(session_gen) = bus.current_gen() else {
+        return Err("bus closed: disconnected".into());
+    };
     let live_launcher = dispatcher
         .state
         .lock()
@@ -1756,12 +2070,14 @@ where
         .clone();
     let mut reject_log = RejectLogger::new();
     let (tx, rx) = mpsc::sync_channel::<Message>(16);
+    let session_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_stop = session_stop.clone();
     let worker_bus = bus.clone();
     let worker_catalog = dispatcher.catalog.clone();
     let worker_state = dispatcher.state.clone();
     let worker_pids = dispatcher.pids.clone();
     let scan = dispatcher.scan;
-    std::thread::spawn(move || {
+    let worker_handle = std::thread::spawn(move || {
         let mut worker = Dispatcher {
             state: worker_state,
             pids: worker_pids,
@@ -1779,6 +2095,11 @@ where
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             if let Some(req) = req {
+                if worker_stop.load(std::sync::atomic::Ordering::SeqCst)
+                    || worker_bus.current_gen() != Some(session_gen)
+                {
+                    continue;
+                }
                 let result = execute_worker_request(
                     &req,
                     &mut worker,
@@ -1786,26 +2107,28 @@ where
                     &mut subscriber,
                     &mut on_worker_log,
                 );
-                if let Ok(mut b) = worker_bus.lock() {
-                    match result {
-                        Ok(v) => {
-                            let _ = b.reply(&req, v);
-                        }
-                        Err(e) => {
-                            let _ = b.reply_error(
-                                &req,
-                                if e == "permission_denied" {
-                                    "permission_denied"
-                                } else if e.starts_with("gap ") {
-                                    "gap"
-                                } else {
-                                    "refused"
-                                },
-                                &e,
-                            );
-                        }
+                match result {
+                    Ok(v) => {
+                        let _ = worker_bus.reply_for_gen(session_gen, &req, v);
+                    }
+                    Err(e) => {
+                        let _ = worker_bus.reply_error_for_gen(
+                            session_gen,
+                            &req,
+                            if e == "permission_denied" {
+                                "permission_denied"
+                            } else if e.starts_with("gap ") {
+                                "gap"
+                            } else {
+                                "refused"
+                            },
+                            &e,
+                        );
                     }
                 }
+            }
+            if worker_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
             }
             if let Some((ref id, ref mut cursor)) = subscriber {
                 if !launcher_authorized(&worker.state, &mut registry, id) {
@@ -1835,17 +2158,16 @@ where
                                         seq: event.seq,
                                         data,
                                     };
-                                    worker_bus
-                                        .lock()
-                                        .ok()
-                                        .and_then(|mut b| {
-                                            albox_dispatcher_api::send_app_state(
-                                                &mut b,
+                                    serde_json::to_value(&wire_event).ok().and_then(|payload| {
+                                        worker_bus
+                                            .send_event_for_gen(
+                                                session_gen,
                                                 id,
-                                                &wire_event,
+                                                "app_state",
+                                                payload,
                                             )
                                             .ok()
-                                        })
+                                    })
                                 })
                                 .is_some();
                             if !sent {
@@ -1859,16 +2181,17 @@ where
                         }
                     }
                     Err(_) => {
-                        if let Ok(state) = worker.state.lock() {
-                            let head = state.events.head();
-                            if let Ok(mut b) = worker_bus.lock() {
-                                let _ = albox_dispatcher_api::send_app_state_gap(
-                                    &mut b,
+                        let head = worker.state.lock().ok().map(|s| s.events.head());
+                        if let Some(head) = head {
+                            if let Ok(payload) = serde_json::to_value(&AppStateGapEvent {
+                                epoch: head.epoch,
+                                seq: head.seq,
+                            }) {
+                                let _ = worker_bus.send_event_for_gen(
+                                    session_gen,
                                     id,
-                                    &AppStateGapEvent {
-                                        epoch: head.epoch,
-                                        seq: head.seq,
-                                    },
+                                    "app_state_gap",
+                                    payload,
                                 );
                             }
                         }
@@ -1878,23 +2201,30 @@ where
             }
         }
     });
+    let mut exit_err: Option<String> = None;
     while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-        let result = {
-            bus.lock()
-                .map_err(|_| "bus poisoned")?
-                .recv(Duration::from_millis(20))
-        };
+        let result = bus.recv_for_gen(session_gen, Duration::from_millis(20));
         match result {
             Ok(req) if req.kind == Kind::Request => {
                 let from = req.from.as_deref().unwrap_or("");
                 if DispatcherOp::parse(&req.op) == Some(DispatcherOp::IdentifyPid) {
                     if from != albox_ipc::broker::BROKER_ID {
-                        let _ = bus.lock().unwrap().reply_error(
+                        match bus.reply_error_for_gen(
+                            session_gen,
                             &req,
                             "permission_denied",
                             "permission_denied",
-                        );
-                        continue;
+                        ) {
+                            Ok(()) => continue,
+                            Err(BusSendError::Stale) => {
+                                exit_err = Some("bus closed: disconnected".into());
+                                break;
+                            }
+                            Err(BusSendError::Transport(e)) => {
+                                exit_err = Some(format!("bus closed: {e}"));
+                                break;
+                            }
+                        }
                     }
                     let mut d = Dispatcher {
                         state: dispatcher.state.clone(),
@@ -1910,25 +2240,42 @@ where
                             .and_then(|pid| d.identify_pid(pid)),
                         Ok(_) => Err("bad_request".into()),
                     };
-                    let mut b = bus.lock().unwrap();
-                    match ans {
-                        Ok(v) => b.reply(&req, v).map_err(|e| e.to_string())?,
-                        Err(e) => b
-                            .reply_error(&req, "refused", &e)
-                            .map_err(|e| e.to_string())?,
+                    let send_res = match ans {
+                        Ok(v) => bus.reply_for_gen(session_gen, &req, v),
+                        Err(e) => bus.reply_error_for_gen(session_gen, &req, "refused", &e),
+                    };
+                    match send_res {
+                        Ok(()) => continue,
+                        Err(BusSendError::Stale) => {
+                            exit_err = Some("bus closed: disconnected".into());
+                            break;
+                        }
+                        Err(BusSendError::Transport(e)) => {
+                            exit_err = Some(format!("bus closed: {e}"));
+                            break;
+                        }
                     }
-                    continue;
                 }
                 if !(from == "root"
                     || from.starts_with("com.albox.system.")
                     || from.starts_with("com.albox.app."))
                 {
-                    let _ = bus.lock().unwrap().reply_error(
+                    match bus.reply_error_for_gen(
+                        session_gen,
                         &req,
                         "permission_denied",
                         "permission_denied",
-                    );
-                    continue;
+                    ) {
+                        Ok(()) => continue,
+                        Err(BusSendError::Stale) => {
+                            exit_err = Some("bus closed: disconnected".into());
+                            break;
+                        }
+                        Err(BusSendError::Transport(e)) => {
+                            exit_err = Some(format!("bus closed: {e}"));
+                            break;
+                        }
+                    }
                 }
                 // Never make an unverified app wait behind a slow spawn. When the
                 // state lock is busy, admit only the cached live launcher hint;
@@ -1938,12 +2285,22 @@ where
                     if !hinted {
                         reject_log.log("state_busy", from, &req, &mut on_reader_log);
                         on_ingress(from, safe_op(&req.op), "state_busy");
-                        let _ = bus.lock().unwrap().reply_error(
+                        match bus.reply_error_for_gen(
+                            session_gen,
                             &req,
                             "permission_denied",
                             "permission_denied",
-                        );
-                        continue;
+                        ) {
+                            Ok(()) => continue,
+                            Err(BusSendError::Stale) => {
+                                exit_err = Some("bus closed: disconnected".into());
+                                break;
+                            }
+                            Err(BusSendError::Transport(e)) => {
+                                exit_err = Some(format!("bus closed: {e}"));
+                                break;
+                            }
+                        }
                     }
                 }
                 match enqueue_worker(&tx, &req) {
@@ -1953,18 +2310,37 @@ where
                     Err(WorkerQueueError::Full) => {
                         reject_log.log("queue_full", from, &req, &mut on_reader_log);
                         on_ingress(from, safe_op(&req.op), "queue_full");
-                        bus.lock()
-                            .unwrap()
-                            .reply_error(&req, "refused", "busy")
-                            .map_err(|e| e.to_string())?;
+                        match bus.reply_error_for_gen(session_gen, &req, "refused", "busy") {
+                            Ok(()) => {}
+                            Err(BusSendError::Stale) => {
+                                exit_err = Some("bus closed: disconnected".into());
+                                break;
+                            }
+                            Err(BusSendError::Transport(e)) => {
+                                exit_err = Some(format!("bus closed: {e}"));
+                                break;
+                            }
+                        }
                     }
-                    Err(WorkerQueueError::Disconnected) => return Err("worker closed".into()),
+                    Err(WorkerQueueError::Disconnected) => {
+                        exit_err = Some("worker closed".into());
+                        break;
+                    }
                 }
             }
             Err(IpcError::Timeout) => std::thread::sleep(Duration::from_millis(5)),
-            Err(e) => return Err(format!("bus closed: {e}")),
+            Err(e) => {
+                exit_err = Some(format!("bus closed: {e}"));
+                break;
+            }
             _ => {}
         }
+    }
+    session_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(tx);
+    let _ = worker_handle.join();
+    if let Some(err) = exit_err {
+        return Err(err);
     }
     Ok(())
 }
@@ -2117,6 +2493,10 @@ mod tests {
                 .unwrap_or_else(|| Ok("com.albox.app.launcher".into()))
         }
     }
+    struct SpawnGate {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
     #[derive(Default)]
     struct FakeSpawn {
         calls: Vec<String>,
@@ -2126,6 +2506,7 @@ mod tests {
         delay: Duration,
         exited: VecDeque<Exited>,
         pid_override: Option<i32>,
+        spawn_gate: Option<SpawnGate>,
     }
     impl SpawnPeer for FakeSpawn {
         fn stop(&mut self, id: &AppId) -> Result<(), String> {
@@ -2142,6 +2523,10 @@ mod tests {
         }
         fn spawn(&mut self, id: &AppId, _fd: &OwnedFd) -> Result<i32, String> {
             self.calls.push(format!("spawn:{}", id.as_str()));
+            if let Some(gate) = self.spawn_gate.take() {
+                let _ = gate.entered.send(());
+                let _ = gate.release.recv_timeout(Duration::from_secs(5));
+            }
             if !self.delay.is_zero() {
                 std::thread::sleep(self.delay);
             }
@@ -3339,10 +3724,18 @@ mod tests {
     struct BrokerFixture {
         root: PathBuf,
         socket: PathBuf,
+        ids: PathBuf,
         broker: albox_ipc::broker::Broker,
     }
-    fn broker_fixture(extra: usize) -> BrokerFixture {
+    fn start_broker(socket: &Path, ids: &Path) -> albox_ipc::broker::Broker {
         use albox_ipc::broker::{Broker, BrokerConfig};
+        let uid = unsafe { libc::geteuid() };
+        let mut cfg = BrokerConfig::new(socket, ids);
+        cfg.root_uid = uid;
+        cfg.trusted_owner = uid;
+        Broker::start(cfg).unwrap()
+    }
+    fn broker_fixture(extra: usize) -> BrokerFixture {
         use std::os::unix::fs::PermissionsExt;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
@@ -3371,13 +3764,11 @@ mod tests {
             std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
         }
         let socket = root.join("bus.sock");
-        let mut cfg = BrokerConfig::new(&socket, &ids);
-        cfg.root_uid = uid;
-        cfg.trusted_owner = uid;
-        let broker = Broker::start(cfg).unwrap();
+        let broker = start_broker(&socket, &ids);
         BrokerFixture {
             root,
             socket,
+            ids,
             broker,
         }
     }
@@ -5596,6 +5987,896 @@ mod tests {
             "expected immediate fail-closed error, took {elapsed:?}"
         );
         fixture.broker.shutdown();
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn bus_reconnect_backoff_and_stale_generation_guards() {
+        let mut d = BUS_RECONNECT_INITIAL;
+        let expected = [
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+            Duration::from_millis(800),
+            Duration::from_millis(1600),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        ];
+        for exp in expected {
+            d = next_reconnect_delay(d, BUS_RECONNECT_MAX);
+            assert_eq!(d, exp);
+        }
+
+        assert!(is_fatal_connect_error(&IpcError::PathTooLong));
+        assert!(!is_fatal_connect_error(&IpcError::UnexpectedPeerUid {
+            expected: 1,
+            got: 2
+        }));
+        assert!(!is_fatal_connect_error(&IpcError::Timeout));
+        assert!(!is_fatal_connect_error(&IpcError::Closed));
+        assert!(!is_fatal_connect_error(&IpcError::Io(
+            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused")
+        )));
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let start = Instant::now();
+        assert!(!sleep_interruptible(Duration::from_secs(5), &stop));
+        assert!(start.elapsed() < Duration::from_millis(100));
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            stop_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        assert!(!sleep_interruptible(Duration::from_secs(5), &stop));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        flipper.join().unwrap();
+
+        let uid = unsafe { libc::geteuid() };
+        let mut disconnected_reg = IpcRegistry::new(Bus::disconnected("/nonexistent", uid));
+        assert_eq!(disconnected_reg.launcher_id(), Err("bus_closed".into()));
+
+        let too_long = format!("/{}", "a".repeat(200));
+        let (catalog, state) = dispatcher_state(FakeSpawn::default());
+        let dispatcher = Dispatcher::new(state, catalog);
+        let start = Instant::now();
+        let err = serve_bus_reconnecting(
+            Bus::disconnected(&too_long, uid),
+            dispatcher,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("socket path too long"),
+            "unexpected fatal error: {err}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        let BrokerFixture {
+            root,
+            socket,
+            ids,
+            broker: broker1,
+        } = broker_fixture(0);
+        let bus = connect_bus(&socket, BUS_WAIT, uid).unwrap();
+        let old_gen = bus.current_gen().unwrap();
+        broker1.shutdown();
+        bus.disconnect_if_gen(old_gen);
+        assert!(!bus.is_connected());
+
+        let broker2 = start_broker(&socket, &ids);
+        let new_gen = loop {
+            match bus.ensure_connected_step() {
+                ReconnectStep::Connected { generation, .. } => break generation,
+                ReconnectStep::Backoff(rem) => std::thread::sleep(rem),
+                ReconnectStep::Retry { wait, .. } => std::thread::sleep(wait),
+                ReconnectStep::Fatal(e) => panic!("unexpected fatal reconnect: {e}"),
+            }
+        };
+        assert_ne!(new_gen, old_gen);
+        bus.disconnect_if_gen(old_gen);
+        assert!(bus.is_connected());
+        assert_eq!(bus.current_gen(), Some(new_gen));
+
+        let dummy_req = Message::new(Kind::Request, 1, "snapshot", json!({}));
+        assert!(matches!(
+            bus.reply_for_gen(old_gen, &dummy_req, json!({})),
+            Err(BusSendError::Stale)
+        ));
+        assert!(matches!(
+            bus.send_event_for_gen(old_gen, "com.albox.system.probe", "app_state", json!({})),
+            Err(BusSendError::Stale)
+        ));
+        assert!(bus.is_connected());
+        assert_eq!(bus.current_gen(), Some(new_gen));
+
+        broker2.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bus_reconnect_unexpected_peer_uid_retries_at_max_delay_and_stops() {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+
+        let root = std::env::temp_dir().join(format!(
+            "dispatcher-uid-mismatch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let socket = root.join("bus.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop_accept = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_accept_bg = stop_accept.clone();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_bg = accepted.clone();
+        let bytes_read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bytes_read_bg = bytes_read.clone();
+        let acceptor = std::thread::spawn(move || {
+            while !stop_accept_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        accepted_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let mut buf = [0u8; 64];
+                        if let Ok(n) = stream.read(&mut buf) {
+                            bytes_read_bg.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let wrong_uid = unsafe { libc::geteuid() }.wrapping_add(1);
+        let bus = Bus::disconnected_with_policy(
+            &socket,
+            wrong_uid,
+            ReconnectPolicy {
+                initial_delay: Duration::from_millis(20),
+                max_delay: Duration::from_millis(150),
+                connect_timeout: Duration::from_millis(200),
+            },
+        );
+        let (catalog, state) = dispatcher_state(FakeSpawn::default());
+        let dispatcher = Dispatcher::new(state.clone(), catalog);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let logs_bg = logs.clone();
+        let server_stop = stop.clone();
+        let server = std::thread::spawn(move || {
+            serve_bus_reconnecting_with_hooks(bus, dispatcher, server_stop, move |line| {
+                logs_bg.lock().unwrap().push(line.to_owned());
+            })
+        });
+
+        std::thread::sleep(Duration::from_millis(380));
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let res = server.join().unwrap();
+        assert_eq!(res, Ok(()));
+        stop_accept.store(true, std::sync::atomic::Ordering::SeqCst);
+        acceptor.join().unwrap();
+
+        let count = accepted.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            (2..=4).contains(&count),
+            "expected bounded retry count in 2..=4, got {count}"
+        );
+        assert_eq!(bytes_read.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("DISPATCHER_BUS_RECONNECT_UID_MISMATCH")));
+        assert!(state.lock().unwrap().spawn.calls.is_empty());
+        assert!(state.lock().unwrap().control.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn serve_bus_reconnecting_honors_stop_while_broker_down() {
+        let uid = unsafe { libc::geteuid() };
+        let missing = std::env::temp_dir().join(format!(
+            "dispatcher-missing-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bus = Bus::disconnected_with_policy(
+            &missing,
+            uid,
+            ReconnectPolicy {
+                initial_delay: Duration::from_secs(5),
+                max_delay: Duration::from_secs(5),
+                connect_timeout: Duration::from_millis(200),
+            },
+        );
+        let (catalog, state) = dispatcher_state(FakeSpawn::default());
+        let dispatcher = Dispatcher::new(state, catalog);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let server =
+            std::thread::spawn(move || serve_bus_reconnecting(bus, dispatcher, server_stop));
+        std::thread::sleep(Duration::from_millis(50));
+        let start = Instant::now();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(server.join().unwrap(), Ok(()));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "stop took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn bus_closed_restart_and_start_wait_for_reconnect() {
+        let (_catalog, state) = dispatcher_state(FakeSpawn::default());
+        {
+            let mut s = state.lock().unwrap();
+            s.restart_at = Some(Instant::now() - Duration::from_millis(1));
+        }
+        let mut reg = FakeRegistry {
+            values: VecDeque::from(vec![
+                Err("bus_closed".into()),
+                Err("bus_closed".into()),
+                Err("bus_closed".into()),
+                Err("bus_closed".into()),
+                Ok("com.albox.app.launcher".into()),
+            ]),
+            calls: 0,
+        };
+        for _ in 0..4 {
+            let mut s = state.lock().unwrap();
+            s.restart_at = Some(Instant::now() - Duration::from_millis(1));
+            assert!(try_scheduled_restart(
+                &mut s,
+                &mut reg,
+                Duration::from_millis(50),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                |_| {},
+            ));
+            assert!(s.supervisor.enabled());
+            assert!(s.restart_at.is_some());
+            assert!(s
+                .control
+                .as_ref()
+                .unwrap()
+                .calls
+                .iter()
+                .all(|c| !c.starts_with("error:")));
+        }
+        {
+            let mut s = state.lock().unwrap();
+            s.restart_at = Some(Instant::now() - Duration::from_millis(1));
+            assert!(try_scheduled_restart(
+                &mut s,
+                &mut reg,
+                Duration::from_millis(50),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                |_| {},
+            ));
+            assert!(s
+                .spawn
+                .calls
+                .contains(&"spawn:com.albox.app.launcher".to_string()));
+        }
+
+        let (_catalog, state2) = dispatcher_state(FakeSpawn::default());
+        let mut reg2 = FakeRegistry {
+            values: VecDeque::from(vec![
+                Err("bus_closed".into()),
+                Ok("com.albox.app.launcher".into()),
+            ]),
+            calls: 0,
+        };
+        let state2_check = state2.clone();
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag_poll = stop_flag.clone();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let control_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let control_calls_cb = control_calls.clone();
+        run_until(
+            &state2,
+            || {
+                Ok(FakeControl {
+                    fail_mint: false,
+                    fail_error: None,
+                    calls: vec![],
+                    ready: VecDeque::from([Ok(Some(1))]),
+                    poll_count: None,
+                    recorder: Some(control_calls_cb.clone()),
+                })
+            },
+            &mut reg2,
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+            move || {
+                if state2_check
+                    .lock()
+                    .unwrap()
+                    .spawn
+                    .calls
+                    .contains(&"spawn:com.albox.app.launcher".to_string())
+                    || Instant::now() >= deadline
+                {
+                    stop_flag_poll.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                stop_flag_poll.load(std::sync::atomic::Ordering::SeqCst)
+            },
+            |_| {},
+        );
+        let guard = state2.lock().unwrap();
+        assert!(guard.supervisor.enabled());
+        assert!(control_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| !c.starts_with("error:")));
+        assert!(guard
+            .spawn
+            .calls
+            .contains(&"spawn:com.albox.app.launcher".to_string()));
+    }
+
+    #[test]
+    fn broker_restart_preserves_control_and_apps_and_resumes_all_ops() {
+        use std::process::{Command, Stdio};
+
+        let BrokerFixture {
+            root,
+            socket,
+            ids,
+            broker: broker1,
+        } = broker_fixture(0);
+        let uid = unsafe { libc::geteuid() };
+        let catalog = Arc::new(catalog_for_ids(&[
+            "com.albox.app.launcher",
+            "com.albox.app.second",
+        ]));
+        let spawn = FakeSpawn {
+            pid_override: Some(std::process::id() as i32),
+            ..FakeSpawn::default()
+        };
+        let state: SharedState<FakeControl, FakeSpawn> =
+            Arc::new(Mutex::new(DispatcherState::new((*catalog).clone(), spawn)));
+        let bus = connect_bus(&socket, BUS_WAIT, uid).unwrap();
+
+        let start_registry = |sock: &Path| {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_bg = stop.clone();
+            let sock = sock.to_path_buf();
+            let handle = std::thread::spawn(move || {
+                let mut reg = connect(&sock, "com.albox.system.registry", BUS_WAIT).unwrap();
+                while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Ok(req) = reg.recv(Duration::from_millis(20)) {
+                        if req.kind == Kind::Request {
+                            let _ = reg.reply(&req, json!({"value": "com.albox.app.launcher"}));
+                        }
+                    }
+                }
+            });
+            (stop, handle)
+        };
+
+        let (reg1_stop, reg1_handle) = start_registry(&socket);
+
+        let control_connect_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let control_connect_count_bg = control_connect_count.clone();
+        let run_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let run_stop_bg = run_stop.clone();
+        let run_state = state.clone();
+        let run_bus = bus.clone();
+        let run_handle = std::thread::spawn(move || {
+            let mut reg = IpcRegistry::new(run_bus);
+            run(
+                &run_state,
+                move || {
+                    control_connect_count_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(FakeControl {
+                        fail_mint: false,
+                        fail_error: None,
+                        calls: vec![],
+                        ready: VecDeque::from([Ok(Some(1))]),
+                        poll_count: None,
+                        recorder: None,
+                    })
+                },
+                &mut reg,
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+                move || run_stop_bg.load(std::sync::atomic::Ordering::SeqCst),
+            );
+        });
+
+        let bus_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bus_stop_bg = bus_stop.clone();
+        let server_bus = bus.clone();
+        let server_dispatcher = Dispatcher::new(state.clone(), catalog.clone());
+        let bus_handle = std::thread::spawn(move || {
+            serve_bus_reconnecting(server_bus, server_dispatcher, bus_stop_bg)
+        });
+
+        let wait_until = |msg: &str, mut f: Box<dyn FnMut() -> bool>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if f() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("timed out waiting for: {msg}");
+        };
+
+        let stop_all_count = || {
+            state
+                .lock()
+                .unwrap()
+                .spawn
+                .calls
+                .iter()
+                .filter(|c| c.as_str() == "stop_all")
+                .count()
+        };
+        wait_until(
+            "launcher start",
+            Box::new(|| {
+                stop_all_count() == 1
+                    && control_connect_count.load(std::sync::atomic::Ordering::SeqCst) == 1
+                    && state
+                        .lock()
+                        .unwrap()
+                        .live_launcher
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|id| id.as_str())
+                        == Some("com.albox.app.launcher")
+            }),
+        );
+
+        let mut launcher = connect(&socket, "com.albox.app.launcher", BUS_WAIT).unwrap();
+        let snap1 = launcher
+            .request(DISPATCHER_ID, "snapshot", json!({}), Duration::from_secs(2))
+            .unwrap();
+        let epoch_before = snap1.payload["cursor"]["epoch"].as_u64().unwrap();
+        let sub1 = launcher
+            .request(
+                DISPATCHER_ID,
+                "subscribe",
+                json!({"epoch": epoch_before, "seq": snap1.payload["cursor"]["seq"].as_u64().unwrap()}),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(sub1.kind, Kind::Reply);
+
+        struct ChildGuard(Option<std::process::Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime::tests::broker_other_app_probe",
+                "--nocapture",
+            ])
+            .env("T857_BROKER_PROBE_SOCKET", &socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let child_pid = child.id() as i32;
+        let _child_guard = ChildGuard(Some(child));
+        state.lock().unwrap().spawn.pid_override = Some(child_pid);
+
+        let launch_res = launcher
+            .request(
+                DISPATCHER_ID,
+                "launch",
+                json!({"id": "com.albox.app.second"}),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(launch_res.kind, Kind::Reply);
+
+        let started_ev = {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match launcher.recv(Duration::from_millis(50)) {
+                    Ok(ev) if ev.kind == Kind::Event && ev.op == "app_state" => break ev,
+                    Ok(_) => {}
+                    Err(IpcError::Timeout) if Instant::now() < deadline => {}
+                    Err(e) => panic!("expected started event: {e}"),
+                }
+            }
+        };
+        assert_eq!(started_ev.payload["data"]["type"], "started");
+        let saved_epoch = started_ev.payload["epoch"].as_u64().unwrap();
+        let saved_seq = started_ev.payload["seq"].as_u64().unwrap();
+
+        let self_pid = std::process::id() as i32;
+        let old_gen = bus.current_gen().unwrap();
+        reg1_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        reg1_handle.join().unwrap();
+        drop(launcher);
+        broker1.shutdown();
+
+        wait_until("bus disconnect", Box::new(|| !bus.is_connected()));
+        assert_eq!(
+            IpcRegistry::new(bus.clone()).launcher_id(),
+            Err("bus_closed".into())
+        );
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.control.is_some());
+            assert_eq!(
+                guard
+                    .spawn
+                    .calls
+                    .iter()
+                    .filter(|c| c.as_str() == "stop_all")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                control_connect_count.load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+            assert!(guard
+                .slots
+                .iter()
+                .any(|id| id.as_str() == "com.albox.app.launcher"));
+            assert!(guard
+                .slots
+                .iter()
+                .any(|id| id.as_str() == "com.albox.app.second"));
+            assert_eq!(
+                guard
+                    .live_launcher
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|id| id.as_str()),
+                Some("com.albox.app.launcher")
+            );
+        }
+        {
+            let pids = server_dispatcher_slot_pids(&state);
+            assert_eq!(pids.get(&self_pid).map(String::as_str), Some("com.albox.app.launcher"));
+            assert_eq!(pids.get(&child_pid).map(String::as_str), Some("com.albox.app.second"));
+        }
+
+        let broker2 = start_broker(&socket, &ids);
+        let (reg2_stop, reg2_handle) = start_registry(&socket);
+        wait_until(
+            "bus reconnect",
+            Box::new(|| bus.is_connected() && bus.current_gen().is_some_and(|g| g != old_gen)),
+        );
+        assert_eq!(
+            IpcRegistry::new(bus.clone()).launcher_id(),
+            Ok("com.albox.app.launcher".into())
+        );
+
+        let mut launcher2 = connect(&socket, "com.albox.app.launcher", BUS_WAIT).unwrap();
+        let snap2 = launcher2
+            .request(DISPATCHER_ID, "snapshot", json!({}), Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(snap2.payload["cursor"]["epoch"].as_u64().unwrap(), epoch_before);
+        let apps: Vec<&str> = snap2.payload["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["id"].as_str())
+            .collect();
+        assert!(apps.contains(&"com.albox.app.launcher"));
+        assert!(apps.contains(&"com.albox.app.second"));
+
+        let stop_res = launcher2
+            .request(
+                DISPATCHER_ID,
+                "stop",
+                json!({"id": "com.albox.app.second"}),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(stop_res.kind, Kind::Reply);
+        assert!(matches!(
+            launcher2.recv(Duration::from_millis(250)),
+            Err(IpcError::Timeout)
+        ));
+
+        let sub2 = launcher2
+            .request(
+                DISPATCHER_ID,
+                "subscribe",
+                json!({"epoch": saved_epoch, "seq": saved_seq}),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(sub2.kind, Kind::Reply);
+        let stopped_ev = {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match launcher2.recv(Duration::from_millis(50)) {
+                    Ok(ev) if ev.kind == Kind::Event && ev.op == "app_state" => break ev,
+                    Ok(_) => {}
+                    Err(IpcError::Timeout) if Instant::now() < deadline => {}
+                    Err(e) => panic!("expected stopped event: {e}"),
+                }
+            }
+        };
+        assert_eq!(stopped_ev.payload["data"]["type"], "stopped");
+
+        let relaunch = launcher2
+            .request(
+                DISPATCHER_ID,
+                "launch",
+                json!({"id": "com.albox.app.second"}),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(relaunch.kind, Kind::Reply);
+        let restarted_ev = {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match launcher2.recv(Duration::from_millis(50)) {
+                    Ok(ev) if ev.kind == Kind::Event && ev.op == "app_state" => break ev,
+                    Ok(_) => {}
+                    Err(IpcError::Timeout) if Instant::now() < deadline => {}
+                    Err(e) => panic!("expected restarted event: {e}"),
+                }
+            }
+        };
+        assert_eq!(restarted_ev.payload["data"]["type"], "started");
+
+        let activate_before = state
+            .lock()
+            .unwrap()
+            .control
+            .as_ref()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|c| c.as_str() == "activate:com.albox.app.second")
+            .count();
+        let act_res = launcher2
+            .request(
+                DISPATCHER_ID,
+                "activate",
+                json!({"id": "com.albox.app.second"}),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(act_res.kind, Kind::Reply);
+        let activate_after = state
+            .lock()
+            .unwrap()
+            .control
+            .as_ref()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|c| c.as_str() == "activate:com.albox.app.second")
+            .count();
+        assert_eq!(activate_after, activate_before + 1);
+        assert_eq!(stop_all_count(), 1);
+        assert_eq!(
+            control_connect_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        run_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        run_handle.join().unwrap();
+        bus_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(bus_handle.join().unwrap(), Ok(()));
+        reg2_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        reg2_handle.join().unwrap();
+        drop(launcher2);
+        broker2.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+        println!("DISPATCHER_BROKER_RECONNECT PASS");
+    }
+
+    fn server_dispatcher_slot_pids(
+        state: &SharedState<FakeControl, FakeSpawn>,
+    ) -> HashMap<i32, String> {
+        state
+            .lock()
+            .unwrap()
+            .slot_pids
+            .iter()
+            .map(|(id, pid)| (*pid, id.as_str().to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn reconnect_guards_cover_fatal_serve_and_registry_errors() {
+        // M12: registry error mapping treats non-Remote transport errors as bus_closed.
+        assert_eq!(map_registry_error(IpcError::Timeout), "registry_unavailable");
+        assert_eq!(map_registry_error(IpcError::Closed), "bus_closed");
+        assert_eq!(
+            map_registry_error(IpcError::Remote {
+                code: "target_unavailable".into(),
+                message: "gone".into(),
+            }),
+            "registry_unavailable"
+        );
+        assert_eq!(
+            map_registry_error(IpcError::Remote {
+                code: "denied".into(),
+                message: "no".into(),
+            }),
+            "denied"
+        );
+        assert_eq!(
+            map_registry_error(IpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe"
+            ))),
+            "bus_closed"
+        );
+
+        let fixture = broker_fixture(0);
+        let uid = unsafe { libc::geteuid() };
+
+        // M11: non-"bus closed:" session error terminates serve_bus_reconnecting_with_hooks.
+        let bus2 = connect_bus(&fixture.socket, BUS_WAIT, uid).unwrap();
+        let (catalog, state) = dispatcher_state(FakeSpawn::default());
+        let dispatcher = Dispatcher::new(state.clone(), catalog);
+        let state_to_poison = state.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = state_to_poison.lock().unwrap();
+            panic!("poison state for M11 test");
+        })
+        .join();
+        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let logs_bg = logs.clone();
+        let err = serve_bus_reconnecting_with_hooks(
+            bus2,
+            dispatcher,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            move |line| logs_bg.lock().unwrap().push(line.to_owned()),
+        )
+        .unwrap_err();
+        assert_eq!(err, "dispatcher state poisoned");
+        assert!(logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("DISPATCHER_BUS_SERVE_FATAL")));
+
+        fixture.broker.shutdown();
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn serve_bus_joins_worker_and_skips_queued_stale_request() {
+        let fixture = broker_fixture(0);
+        let uid = unsafe { libc::geteuid() };
+        let catalog = Arc::new(catalog_for_ids(&[
+            "com.albox.app.second",
+            "com.albox.app.third",
+        ]));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let spawn = FakeSpawn {
+            spawn_gate: Some(SpawnGate {
+                entered: entered_tx,
+                release: release_rx,
+            }),
+            ..Default::default()
+        };
+        let state: SharedState<FakeControl, FakeSpawn> =
+            Arc::new(Mutex::new(DispatcherState::new((*catalog).clone(), spawn)));
+        state.lock().unwrap().control = Some(FakeControl {
+            fail_mint: false,
+            fail_error: None,
+            calls: vec![],
+            ready: VecDeque::new(),
+            poll_count: None,
+            recorder: None,
+        });
+        let bus = connect_bus(&fixture.socket, BUS_WAIT, uid).unwrap();
+        let bus_poll = bus.clone();
+        let dispatcher = Dispatcher::new(state.clone(), catalog);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_bg = done.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let (ingress_tx, ingress_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let res = serve_bus_with_hooks(
+                bus,
+                dispatcher,
+                stop_bg,
+                |_| {},
+                |_| {},
+                move |from, op, outcome| {
+                    let _ = ingress_tx.send((from.to_owned(), op.to_owned(), outcome));
+                },
+            );
+            done_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            res
+        });
+
+        let mut probe_client = connect(&fixture.socket, "com.albox.system.probe", BUS_WAIT).unwrap();
+        let mut root_client = connect(&fixture.socket, "root", BUS_WAIT).unwrap();
+        // Send request 1 (launch second) and wait until the worker enters FakeSpawn::spawn.
+        let req1_thread = std::thread::spawn(move || {
+            let _ = probe_client.request(
+                DISPATCHER_ID,
+                "launch",
+                json!({"id": "com.albox.app.second"}),
+                Duration::from_secs(5),
+            );
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker entered request 1 spawn");
+
+        // Send request 2 (launch third) and wait until it is enqueued on the worker channel.
+        let req2_thread = std::thread::spawn(move || {
+            let _ = root_client.request(
+                DISPATCHER_ID,
+                "launch",
+                json!({"id": "com.albox.app.third"}),
+                Duration::from_secs(5),
+            );
+        });
+        loop {
+            let (from, op, outcome) = ingress_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("request 2 enqueued");
+            if from == "root" && op == "launch" && outcome == "enqueued" {
+                break;
+            }
+        }
+
+        // Shut down the broker while request 1 is parked inside FakeSpawn::spawn.
+        fixture.broker.shutdown();
+        let eof_deadline = Instant::now() + Duration::from_secs(5);
+        while bus_poll.is_connected() {
+            assert!(
+                Instant::now() < eof_deadline,
+                "timed out waiting for bus disconnect"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        // M9: serve_bus must not return until its worker thread has finished and joined.
+        assert!(
+            !done.load(std::sync::atomic::Ordering::SeqCst),
+            "serve_bus returned before worker exited"
+        );
+
+        release_tx.send(()).expect("release worker");
+        let res = server.join().unwrap();
+        let _ = req1_thread.join();
+        let _ = req2_thread.join();
+        assert!(res.is_err(), "expected bus closed error, got {res:?}");
+        // M7: request 2 was queued from the dead session and must be skipped.
+        assert_eq!(
+            state.lock().unwrap().spawn.calls,
+            vec!["spawn:com.albox.app.second"]
+        );
         let _ = std::fs::remove_dir_all(&fixture.root);
     }
 }
