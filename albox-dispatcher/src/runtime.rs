@@ -59,8 +59,6 @@ pub trait ControlPeer {
     fn activate_app(&mut self, _id: &str) -> Result<(), String> {
         Err("activate_unavailable".into())
     }
-    fn show_error(&mut self, reason: &str) -> Result<(), String>;
-    fn clear_error(&mut self) -> Result<(), String>;
 }
 pub trait RegistryPeer {
     fn launcher_id(&mut self) -> Result<String, String>;
@@ -124,13 +122,6 @@ impl ControlPeer for IpcControl {
     }
     fn activate_app(&mut self, id: &str) -> Result<(), String> {
         self.request("activate_app", json!({"label":id})).map(drop)
-    }
-    fn show_error(&mut self, reason: &str) -> Result<(), String> {
-        self.request("show_error", json!({"reason":reason}))
-            .map(drop)
-    }
-    fn clear_error(&mut self) -> Result<(), String> {
-        self.request("clear_error", json!({})).map(drop)
     }
 }
 impl IpcControl {
@@ -676,9 +667,6 @@ pub fn start_launcher<C: ControlPeer, R: RegistryPeer + ?Sized, S: SpawnPeer>(
     if started.elapsed() > spawn_timeout {
         return Err("spawn_timeout".into());
     }
-    control
-        .clear_error()
-        .map_err(|_| "clear_error_failed".to_owned())?;
     Ok(id)
 }
 fn registry_id<R: RegistryPeer + ?Sized>(
@@ -1099,16 +1087,6 @@ impl LauncherFailureInfo {
     }
 }
 
-/// Remove the error screen once the launcher runs. A slow compositor still
-/// handles the request later, so a timeout is no reason to give up a launcher
-/// that has started.
-fn clear_error<C: ControlPeer>(control: &mut C) -> Result<(), LauncherFailureInfo> {
-    match control.clear_error() {
-        Err(e) if !is_timeout(&e) => Err(LauncherFailureInfo::new("clear_error_failed")),
-        _ => Ok(()),
-    }
-}
-
 fn start_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
     state: &mut DispatcherState<C, S>,
     registry: &mut R,
@@ -1154,11 +1132,6 @@ fn start_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
     if started.elapsed() > spawn_timeout {
         return Err(LauncherFailureInfo::new("spawn_timeout"));
     }
-    state
-        .control
-        .as_mut()
-        .ok_or_else(|| LauncherFailureInfo::new("control_disconnected"))
-        .and_then(clear_error)?;
     state.slots.push(id.clone());
     state.slot_pids.insert(id.clone(), pid);
     record_pid(state, &id, pid);
@@ -1211,11 +1184,6 @@ fn restart_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
     if started.elapsed() > spawn_timeout {
         return Err(LauncherFailureInfo::new("spawn_timeout"));
     }
-    state
-        .control
-        .as_mut()
-        .ok_or_else(|| LauncherFailureInfo::new("control_disconnected"))
-        .and_then(clear_error)?;
     state.slots.push(id.clone());
     state.slot_pids.insert(id.clone(), pid);
     record_pid(state, &id, pid);
@@ -1247,10 +1215,9 @@ fn handle_launcher_exit<C: ControlPeer, S: SpawnPeer, L: FnMut(&str)>(
     match failure {
         LauncherFailure::CrashLoop => {
             state.restart_at = None;
-            on_log(&format!("DISPATCHER_LAUNCHER_CRASH_LOOP id={id}"));
-            if let Some(control) = state.control.as_mut() {
-                let _ = control.show_error("launcher-crash-loop");
-            }
+            on_log(&format!(
+                "DISPATCHER_LAUNCHER_CRASH_LOOP id={id} reason=launcher-crash-loop"
+            ));
         }
         LauncherFailure::RestartAfter(delay) => {
             state.restart_at = Some(Instant::now() + delay);
@@ -1367,9 +1334,6 @@ where
             state.restart_at = Some(Instant::now() + BUS_CLOSED_RESTART_DELAY);
             return true;
         }
-        if let Some(control) = state.control.as_mut() {
-            let _ = control.show_error(&failure.reason);
-        }
         let launcher_id = state
             .launcher
             .as_ref()
@@ -1462,8 +1426,6 @@ pub fn run_until<C, S, R, F, Stop, Log>(
                     }
                     if failure.reason == "bus_closed" && guard.supervisor.enabled() {
                         guard.restart_at = Some(Instant::now() + BUS_CLOSED_RESTART_DELAY);
-                    } else if let Some(control) = guard.control.as_mut() {
-                        let _ = control.show_error(&failure.reason);
                     }
                 }
             }
@@ -2419,7 +2381,6 @@ mod tests {
         calls: Vec<String>,
         ready: VecDeque<Result<Option<u64>, String>>,
         poll_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
-        recorder: Option<Arc<Mutex<Vec<String>>>>,
     }
     impl ControlPeer for FakeControl {
         fn ready(&mut self) -> Result<u64, String> {
@@ -2449,24 +2410,6 @@ mod tests {
             self.calls.push(format!("activate:{id}"));
             if self.fail_error.as_deref() == Some("activate") {
                 return Err("activate_failed".into());
-            }
-            Ok(())
-        }
-        fn show_error(&mut self, reason: &str) -> Result<(), String> {
-            self.calls.push(format!("error:{reason}"));
-            if let Some(recorder) = &self.recorder {
-                recorder.lock().unwrap().push(format!("error:{reason}"));
-            }
-            if self.fail_error.as_deref() == Some(reason) {
-                Err("show_error_failed".into())
-            } else {
-                Ok(())
-            }
-        }
-        fn clear_error(&mut self) -> Result<(), String> {
-            self.calls.push("clear_error".into());
-            if self.fail_error.as_deref() == Some("clear_error_timeout") {
-                return Err(IpcError::Timeout.to_string());
             }
             Ok(())
         }
@@ -2576,7 +2519,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         });
         let began = Instant::now();
         let error = start_launcher_state(
@@ -2587,22 +2529,10 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.reason, "registry_unavailable");
-        state
-            .control
-            .as_mut()
-            .unwrap()
-            .show_error(&error.reason)
-            .unwrap();
         assert!(began.elapsed() >= Duration::from_secs(10));
         assert!(began.elapsed() <= Duration::from_secs(14));
         assert_eq!(state.spawn.calls, ["stop_all"]);
         assert!(state.restart_at.is_none());
-        assert!(state
-            .control
-            .as_ref()
-            .unwrap()
-            .calls
-            .contains(&"error:registry_unavailable".into()));
         println!("DISPATCHER_REGISTRY_WAIT PASS");
     }
     #[test]
@@ -2619,7 +2549,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         });
         let began = Instant::now();
         let id = start_launcher_state(
@@ -2658,7 +2587,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         };
         let mut reg = registry(Ok("com.albox.app.launcher".into()));
         let mut sp = FakeSpawn::default();
@@ -2672,10 +2600,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sp.calls, ["stop_all", "spawn:com.albox.app.launcher"]);
-        assert_eq!(
-            ctl.calls,
-            ["mint:com.albox.app.launcher:launcher", "clear_error"]
-        );
+        assert_eq!(ctl.calls, ["mint:com.albox.app.launcher:launcher"]);
         assert_eq!(sp.live, 1);
         println!("LAUNCHER_START_ORDER PASS");
     }
@@ -2708,7 +2633,6 @@ mod tests {
                 calls: vec![],
                 ready: VecDeque::new(),
                 poll_count: None,
-                recorder: None,
             };
             struct PersistentError(&'static str);
             impl RegistryPeer for PersistentError {
@@ -2746,11 +2670,6 @@ mod tests {
                 .calls
                 .iter()
                 .all(|call| call != "spawn:com.albox.app.launcher"));
-            ctl.show_error(&reason).unwrap();
-            assert!(ctl
-                .calls
-                .iter()
-                .any(|call| call == &format!("error:{expected}")));
         }
         for (delay, expected) in [
             (Duration::ZERO, "spawn_failed"),
@@ -2762,7 +2681,6 @@ mod tests {
                 calls: vec![],
                 ready: VecDeque::new(),
                 poll_count: None,
-                recorder: None,
             };
             let mut reg = registry(Ok("com.albox.app.launcher".into()));
             let mut sp = FakeSpawn {
@@ -2784,11 +2702,6 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(got, expected);
-            ctl.show_error(&got).unwrap();
-            assert!(ctl
-                .calls
-                .iter()
-                .any(|call| call == &format!("error:{expected}")));
         }
         let mut ctl = FakeControl {
             fail_mint: false,
@@ -2796,7 +2709,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         };
         struct MissingRegistry;
         impl RegistryPeer for MissingRegistry {
@@ -2823,16 +2735,14 @@ mod tests {
         println!("NO_FALLBACK_ERROR PASS");
     }
     #[test]
-    fn run_logs_and_shows_error_without_fallback() {
+    fn run_logs_error_without_fallback() {
         let c = catalog();
-        let recorder = Arc::new(Mutex::new(Vec::new()));
         let control = FakeControl {
             fail_mint: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::from([Ok(Some(7)), Err("closed".into())]),
             poll_count: None,
-            recorder: Some(recorder.clone()),
         };
         let state: SharedState<FakeControl, FakeSpawn> =
             Arc::new(Mutex::new(DispatcherState::new(c, FakeSpawn::default())));
@@ -2869,10 +2779,6 @@ mod tests {
         assert!(logs
             .iter()
             .any(|line| line == "DISPATCHER_LAUNCHER_FAILED reason=registry_unavailable"));
-        assert!(recorder
-            .lock()
-            .unwrap()
-            .contains(&"error:registry_unavailable".to_owned()));
         assert!(g.control.is_none());
         drop(g);
     }
@@ -2887,7 +2793,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::from([Ok(Some(1)), Ok(None), Ok(Some(2)), Err("closed".into())]),
             poll_count: Some(count.clone()),
-            recorder: None,
         };
         let state: SharedState<FakeControl, FakeSpawn> = Arc::new(Mutex::new(
             DispatcherState::new(c.clone(), FakeSpawn::default()),
@@ -2936,7 +2841,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::from([Ok(Some(9)), Err("closed".into())]),
             poll_count: Some(polls),
-            recorder: None,
         };
         let state: SharedState<FakeControl, FakeSpawn> =
             Arc::new(Mutex::new(DispatcherState::new(c, FakeSpawn::default())));
@@ -3028,7 +2932,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         });
         let mut control = state.clone();
         let id = AppId::parse(b"com.albox.app.launcher").unwrap();
@@ -3119,13 +3022,12 @@ mod tests {
         supervisor.wait_for_retry(&mut sleeper, Duration::from_millis(250));
         assert_eq!(*calls.lock().unwrap(), [Duration::from_millis(250)]);
 
-        let mut ctl = FakeControl {
+        let ctl = FakeControl {
             fail_mint: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         };
         let mut state = DispatcherState::new(catalog(), FakeSpawn::default());
         state.control = Some(ctl);
@@ -3144,11 +3046,9 @@ mod tests {
             [
                 "DISPATCHER_LAUNCHER_RESTART id=com.albox.app.launcher delay_ms=250",
                 "DISPATCHER_LAUNCHER_RESTART id=com.albox.app.launcher delay_ms=1000",
-                "DISPATCHER_LAUNCHER_CRASH_LOOP id=com.albox.app.launcher",
+                "DISPATCHER_LAUNCHER_CRASH_LOOP id=com.albox.app.launcher reason=launcher-crash-loop",
             ]
         );
-        ctl = state.control.take().unwrap();
-        assert!(ctl.calls.contains(&"error:launcher-crash-loop".to_owned()));
         println!("LAUNCHER_BACKOFF PASS");
         println!("LAUNCHER_CRASH_LOOP_ERROR PASS");
         println!("DISPATCHER_LAUNCHER_DIAGNOSTICS PASS");
@@ -3164,7 +3064,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         });
         state.launcher = Some(RunningLauncher {
             id: id.clone(),
@@ -3199,7 +3098,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         });
         let mut reg = registry(Ok("com.albox.app.launcher".into()));
         let mut logs = Vec::new();
@@ -3222,19 +3120,6 @@ mod tests {
         assert!(state.restart_at.is_none());
         assert_eq!(state.supervisor.backoff_index, 2);
         assert_eq!(reg.calls, 3);
-        let control = state.control.as_ref().unwrap();
-        assert_eq!(
-            control
-                .calls
-                .iter()
-                .filter(|c| c.as_str() == "error:mint_client_failed")
-                .count(),
-            3
-        );
-        assert!(control
-            .calls
-            .iter()
-            .any(|c| c == "error:launcher-crash-loop"));
         assert_eq!(logs.len(), 6);
         assert!(logs
             .iter()
@@ -3244,7 +3129,7 @@ mod tests {
             .any(|line| line == "DISPATCHER_LAUNCHER_RESTART id=unknown delay_ms=1000"));
         assert!(logs
             .iter()
-            .any(|line| line == "DISPATCHER_LAUNCHER_CRASH_LOOP id=unknown"));
+            .any(|line| line == "DISPATCHER_LAUNCHER_CRASH_LOOP id=unknown reason=launcher-crash-loop"));
         assert_eq!(
             logs.iter()
                 .filter(|line| line.starts_with("DISPATCHER_LAUNCHER_FAILED "))
@@ -3275,7 +3160,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         });
         let id = AppId::parse(b"com.albox.app.launcher").unwrap();
         state.launch(&id).unwrap();
@@ -3412,7 +3296,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         });
         let mut registry = registry(Ok("com.albox.app.launcher".into()));
         let mut logs = Vec::new();
@@ -3429,13 +3312,6 @@ mod tests {
             logs[0],
             "DISPATCHER_LAUNCHER_FAILED reason=mint_client_failed detail=failed"
         );
-        assert!(state
-            .control
-            .as_ref()
-            .unwrap()
-            .calls
-            .iter()
-            .any(|call| call == "error:mint_client_failed"));
         println!("MINT_FAILURE_DETAIL_LOG PASS");
     }
 
@@ -3581,7 +3457,6 @@ mod tests {
             seen,
             [
                 "1:mint_client",
-                "1:clear_error",
                 "1:mint_client",
                 "1:activate_app",
                 "1:activate_app"
@@ -3621,30 +3496,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
-        }
-    }
-
-    #[test]
-    fn slow_clear_error_keeps_the_started_launcher() {
-        for restart in [false, true] {
-            let mut state = DispatcherState::new(catalog(), FakeSpawn::default());
-            state.control = Some(timing_out_control("clear_error_timeout"));
-            let mut reg = registry(Ok("com.albox.app.launcher".into()));
-            let start = if restart {
-                restart_launcher_state
-            } else {
-                start_launcher_state
-            };
-            start(
-                &mut state,
-                &mut reg,
-                Duration::from_millis(1),
-                Duration::from_secs(1),
-            )
-            .unwrap();
-            assert!(state.launcher.is_some());
-            assert_eq!(state.slots.len(), 1);
         }
     }
 
@@ -3771,7 +3622,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         });
         (catalog, state)
     }
@@ -3856,19 +3706,10 @@ mod tests {
                 REGISTRY_BUDGET,
                 Duration::from_secs(1),
             );
-            if let Err(failure) = &result {
-                guard
-                    .control
-                    .as_mut()
-                    .unwrap()
-                    .show_error(&failure.reason)
-                    .unwrap();
-            }
             (
                 result.map_err(|e| e.reason),
                 began.elapsed(),
                 guard.spawn.calls.clone(),
-                guard.control.as_ref().unwrap().calls.clone(),
             )
         });
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -3881,13 +3722,10 @@ mod tests {
             root_tx.send(result).unwrap();
         });
         assert!(app.join().unwrap() < Duration::from_secs(1));
-        let (error, elapsed, spawn_calls, control_calls) = start_thread.join().unwrap();
+        let (error, elapsed, spawn_calls) = start_thread.join().unwrap();
         assert_eq!(error, Err("registry_unavailable".into()));
         assert!(elapsed >= Duration::from_secs(10) && elapsed <= Duration::from_secs(14));
         assert_eq!(spawn_calls, ["stop_all"]);
-        assert!(control_calls
-            .iter()
-            .any(|c| c == "error:registry_unavailable"));
         assert!(root_rx
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
@@ -4052,7 +3890,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         });
         let id = AppId::parse(b"com.albox.app.launcher").unwrap();
         let pid = std::process::id() as i32;
@@ -4123,7 +3960,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         });
         start_launcher_state(
             &mut state.lock().unwrap(),
@@ -4297,7 +4133,6 @@ mod tests {
                 calls: vec![],
                 ready: VecDeque::new(),
                 poll_count: None,
-                recorder: None,
             });
             s.launcher = Some(RunningLauncher {
                 id: launch.clone(),
@@ -4348,7 +4183,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         });
         let mut registry = registry(Ok("com.albox.app.launcher".into()));
         start_launcher_state(
@@ -4491,7 +4325,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         });
         let bus = connect_bus(
             &fixture.socket,
@@ -4729,7 +4562,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         });
         let pid = std::process::id() as i32;
         state.lock().unwrap().pids.lock().unwrap().insert(
@@ -4854,7 +4686,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         });
         let reg_socket = fixture.socket.clone();
         let (reg_ready_tx, reg_ready_rx) = mpsc::channel();
@@ -5165,7 +4996,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         });
         let bus = connect_bus(
             &fixture.socket,
@@ -5299,7 +5129,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         });
         struct StaticRegistry(&'static str);
         impl RegistryPeer for StaticRegistry {
@@ -5399,7 +5228,6 @@ mod tests {
                 calls: vec![],
                 ready: VecDeque::new(),
                 poll_count: None,
-                recorder: None,
             });
             es.slots.push(launcher_id.clone());
             es.slot_pids.insert(launcher_id.clone(), 1234);
@@ -5441,7 +5269,6 @@ mod tests {
                     calls: vec![],
                     ready: VecDeque::from([Err("disconnected".into())]),
                     poll_count: None,
-                    recorder: None,
                 })
             },
             &mut StaticRegistry(launcher),
@@ -5674,7 +5501,6 @@ mod tests {
                 calls: vec![],
                 ready: VecDeque::new(),
                 poll_count: None,
-                recorder: None,
             });
             s.pids.lock().unwrap().insert(
                 self_pid,
@@ -6224,13 +6050,6 @@ mod tests {
             ));
             assert!(s.supervisor.enabled());
             assert!(s.restart_at.is_some());
-            assert!(s
-                .control
-                .as_ref()
-                .unwrap()
-                .calls
-                .iter()
-                .all(|c| !c.starts_with("error:")));
         }
         {
             let mut s = state.lock().unwrap();
@@ -6261,8 +6080,6 @@ mod tests {
         let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_flag_poll = stop_flag.clone();
         let deadline = Instant::now() + Duration::from_secs(3);
-        let control_calls = Arc::new(Mutex::new(Vec::<String>::new()));
-        let control_calls_cb = control_calls.clone();
         run_until(
             &state2,
             || {
@@ -6272,7 +6089,6 @@ mod tests {
                     calls: vec![],
                     ready: VecDeque::from([Ok(Some(1))]),
                     poll_count: None,
-                    recorder: Some(control_calls_cb.clone()),
                 })
             },
             &mut reg2,
@@ -6295,11 +6111,6 @@ mod tests {
         );
         let guard = state2.lock().unwrap();
         assert!(guard.supervisor.enabled());
-        assert!(control_calls
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|c| !c.starts_with("error:")));
         assert!(guard
             .spawn
             .calls
@@ -6366,7 +6177,6 @@ mod tests {
                         calls: vec![],
                         ready: VecDeque::from([Ok(Some(1))]),
                         poll_count: None,
-                        recorder: None,
                     })
                 },
                 &mut reg,
@@ -6767,7 +6577,6 @@ mod tests {
             calls: vec![],
             ready: VecDeque::new(),
             poll_count: None,
-            recorder: None,
         });
         let bus = connect_bus(&fixture.socket, BUS_WAIT, uid).unwrap();
         let bus_poll = bus.clone();
