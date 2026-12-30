@@ -23,6 +23,7 @@ pub enum Request {
     Spawn(AppId),
     StopAll,
     Stop(AppId),
+    List,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -87,6 +88,15 @@ pub fn parse_request(msg: &Message, has_fd: bool) -> Result<Request, Refusal> {
                 return Err(Refusal::FdCount);
             }
             Ok(Request::StopAll)
+        }
+        "list" => {
+            if !obj?.is_empty() {
+                return Err(Refusal::BadRequest);
+            }
+            if has_fd {
+                return Err(Refusal::FdCount);
+            }
+            Ok(Request::List)
         }
         _ => Err(Refusal::UnknownOp),
     }
@@ -153,7 +163,6 @@ impl<O: Os, L: Launcher> Daemon<O, L> {
                 let alive = conn.as_ref().is_some_and(|c| self.serve_one(c));
                 if !alive {
                     conn = None;
-                    self.on_disconnect();
                 }
             }
         }
@@ -214,29 +223,54 @@ impl<O: Os, L: Launcher> Daemon<O, L> {
                         c.reply_error(message.id, &op, "stuck", "a group did not die")
                     }
                 },
-                Ok(Request::Spawn(id)) => match self.spawn(&id, fd) {
-                    Ok(pid) => {
-                        debug_line(
-                            DEBUG_LOG,
-                            "SPAWN_START",
-                            start_fields(id.as_str(), Some(pid), "ok"),
-                        );
-                        c.reply(
-                            message.id,
-                            &op,
-                            json!({ "id": id.as_str(), "pid": pid }),
-                            None,
-                        )
+                Ok(Request::List) => {
+                    let exited = self.procs.reap(&mut self.os);
+                    for e in &exited {
+                        send_exited(c, e);
                     }
-                    Err(e) => {
-                        debug_line(
-                            DEBUG_LOG,
-                            "SPAWN_START",
-                            start_fields(id.as_str(), None, e.code),
-                        );
-                        c.reply_error(message.id, &op, e.code, "start refused")
+                    let procs: Vec<Value> = self
+                        .procs
+                        .list()
+                        .into_iter()
+                        .map(|p| {
+                            json!({
+                                "id": p.id,
+                                "pid": p.pid,
+                                "start_time": p.start_time,
+                            })
+                        })
+                        .collect();
+                    c.reply(message.id, &op, json!({ "procs": procs }), None)
+                }
+                Ok(Request::Spawn(id)) => {
+                    let exited = self.procs.reap(&mut self.os);
+                    for e in &exited {
+                        send_exited(c, e);
                     }
-                },
+                    match self.spawn(&id, fd) {
+                        Ok(pid) => {
+                            debug_line(
+                                DEBUG_LOG,
+                                "SPAWN_START",
+                                start_fields(id.as_str(), Some(pid), "ok"),
+                            );
+                            c.reply(
+                                message.id,
+                                &op,
+                                json!({ "id": id.as_str(), "pid": pid }),
+                                None,
+                            )
+                        }
+                        Err(e) => {
+                            debug_line(
+                                DEBUG_LOG,
+                                "SPAWN_START",
+                                start_fields(id.as_str(), None, e.code),
+                            );
+                            c.reply_error(message.id, &op, e.code, "start refused")
+                        }
+                    }
+                }
             }
         };
         reply.is_ok()
@@ -244,11 +278,17 @@ impl<O: Os, L: Launcher> Daemon<O, L> {
 
     fn spawn(&mut self, id: &AppId, fd: Option<OwnedFd>) -> Result<i32, StartError> {
         let fd = fd.ok_or(StartError { code: "bad_fd" })?;
+        if self.procs.has_id(id.as_str()) {
+            return Err(StartError {
+                code: "already_running",
+            });
+        }
         if self.procs.is_full() {
             return Err(StartError { code: "busy" });
         }
         let pid = self.launcher.start(id, fd)?;
-        self.procs.add(id.as_str(), pid);
+        let start_time = self.os.start_time(pid);
+        self.procs.add(id.as_str(), pid, start_time);
         Ok(pid)
     }
 
@@ -463,20 +503,36 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_kills_every_group() {
+    fn disconnect_keeps_groups_alive_and_daemon_exit_kills_them() {
         let t = Duration::from_secs(2);
         let mut os = FakeOs::default();
         os.app(100, libc::SIGKILL);
         os.app(101, libc::SIGKILL);
+        os.start_times.insert(100, 111);
+        os.start_times.insert(101, 222);
         let d = Daemon::new(os, FakeLauncher(VecDeque::from([100, 101])), me());
         let (path, stop, h) = serve(d);
         let mut c = Client::connect(&path, t).unwrap();
-        for _ in 0..2 {
-            let r = spawn_req(&mut c, json!({"id":"a"}));
+        for id in ["a", "b"] {
+            let r = spawn_req(&mut c, json!({"id": id}));
             assert_eq!(r.message.kind, Kind::Reply);
         }
         drop(c);
         std::thread::sleep(Duration::from_millis(700));
+        // Reconnect before daemon exit: both groups must still be alive.
+        let mut c2 = Client::connect(&path, t).unwrap();
+        let list = c2.request("list", json!({})).unwrap();
+        assert_eq!(list.message.kind, Kind::Reply);
+        assert_eq!(
+            list.message.payload,
+            json!({
+                "procs": [
+                    { "id": "a", "pid": 100, "start_time": 111 },
+                    { "id": "b", "pid": 101, "start_time": 222 },
+                ]
+            })
+        );
+        drop(c2);
         stop.store(true, Ordering::SeqCst);
         let d = h.join().unwrap();
         assert!(d.procs.is_empty());
@@ -484,7 +540,7 @@ mod tests {
         assert_eq!(
             killed,
             [(100, libc::SIGKILL), (101, libc::SIGKILL)],
-            "KILL_ON_DISCONNECT (injected table, not a real-uid proof)"
+            "daemon exit must still kill every group"
         );
     }
 
@@ -552,8 +608,8 @@ mod tests {
         os.app(100, libc::SIGTERM);
         os.app(101, libc::SIGKILL);
         let mut d = Daemon::new(os, FakeLauncher(VecDeque::new()), me());
-        d.procs.add("a", 100);
-        d.procs.add("launcher", 101);
+        d.procs.add("a", 100, 1);
+        d.procs.add("launcher", 101, 2);
         let (path, stop, h) = serve(d);
         let stream = UnixStream::connect(&path).unwrap();
         let t = Duration::from_secs(9);
@@ -587,13 +643,104 @@ mod tests {
         let d = Daemon::new(FakeOs::default(), FakeLauncher(pids), me());
         let (path, stop, h) = serve(d);
         let mut c = Client::connect(&path, t).unwrap();
-        for _ in 0..MAX_APPS {
-            let r = spawn_req(&mut c, json!({"id":"a"}));
+        for i in 0..MAX_APPS {
+            let id = format!("a{i}");
+            let r = spawn_req(&mut c, json!({"id": id}));
             assert_eq!(r.message.kind, Kind::Reply);
         }
-        let r = spawn_req(&mut c, json!({"id":"a"}));
+        let r = spawn_req(&mut c, json!({"id":"extra"}));
         assert_eq!(r.message.kind, Kind::Error);
         assert_eq!(r.message.payload["code"], "busy");
+        // Duplicate live id returns already_running even when table is full.
+        let r = spawn_req(&mut c, json!({"id":"a0"}));
+        assert_eq!(r.message.kind, Kind::Error);
+        assert_eq!(r.message.payload["code"], "already_running");
+        stop.store(true, Ordering::SeqCst);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn list_reaps_exited_and_validates_request() {
+        use albox_ipc::{recv_message, send_message, Deadline, MAX_REPLY_LEN, MAX_REQUEST_LEN};
+        let mut os = FakeOs::default();
+        os.gone.insert(100, 0);
+        os.app(101, libc::SIGKILL);
+        let mut d = Daemon::new(os, FakeLauncher(VecDeque::new()), me());
+        d.procs.add("dead", 100, 11);
+        d.procs.add("live", 101, 22);
+        let (path, stop, h) = serve(d);
+        let stream = UnixStream::connect(&path).unwrap();
+        let t = Duration::from_secs(2);
+        send_message(
+            &stream,
+            req("list", json!({})),
+            MAX_REQUEST_LEN,
+            None,
+            Deadline::after(t),
+        )
+        .unwrap();
+        let event = recv_message(&stream, MAX_REPLY_LEN, Deadline::after(t)).unwrap();
+        assert_eq!(event.message.kind, Kind::Event);
+        assert_eq!(event.message.op, "exited");
+        assert_eq!(event.message.payload["id"], "dead");
+        assert_eq!(event.message.payload["pid"], 100);
+        let reply = recv_message(&stream, MAX_REPLY_LEN, Deadline::after(t)).unwrap();
+        assert_eq!(reply.message.kind, Kind::Reply);
+        assert_eq!(reply.message.op, "list");
+        assert_eq!(
+            reply.message.payload,
+            json!({ "procs": [{ "id": "live", "pid": 101, "start_time": 22 }] })
+        );
+        // Reject extra fields and fd on list.
+        let mut c = Client::from_stream(stream, t);
+        assert_eq!(
+            c.request("list", json!({"id":"a"}))
+                .unwrap()
+                .message
+                .kind,
+            Kind::Error
+        );
+        let (fd, _peer) = UnixStream::pair().unwrap();
+        assert_eq!(
+            c.request_with_fd("list", json!({}), Some(fd.as_fd()))
+                .unwrap()
+                .message
+                .payload["code"],
+            "bad_fd"
+        );
+        drop(c);
+        stop.store(true, Ordering::SeqCst);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn spawn_pre_reaps_exited_id_for_relaunch() {
+        use albox_ipc::{recv_message, send_message, Deadline, MAX_REPLY_LEN, MAX_REQUEST_LEN};
+        let mut os = FakeOs::default();
+        os.gone.insert(100, 0);
+        os.start_times.insert(101, 555);
+        let mut d = Daemon::new(os, FakeLauncher(VecDeque::from([101])), me());
+        d.procs.add("a", 100, 444);
+        let (path, stop, h) = serve(d);
+        let stream = UnixStream::connect(&path).unwrap();
+        let t = Duration::from_secs(2);
+        let (fd, _peer) = UnixStream::pair().unwrap();
+        send_message(
+            &stream,
+            req("spawn", json!({"id":"a"})),
+            MAX_REQUEST_LEN,
+            Some(fd.as_fd()),
+            Deadline::after(t),
+        )
+        .unwrap();
+        let event = recv_message(&stream, MAX_REPLY_LEN, Deadline::after(t)).unwrap();
+        assert_eq!(event.message.kind, Kind::Event);
+        assert_eq!(event.message.payload["id"], "a");
+        assert_eq!(event.message.payload["pid"], 100);
+        let reply = recv_message(&stream, MAX_REPLY_LEN, Deadline::after(t)).unwrap();
+        assert_eq!(reply.message.kind, Kind::Reply);
+        assert_eq!(reply.message.payload["pid"], 101);
+        drop(stream);
         stop.store(true, Ordering::SeqCst);
         h.join().unwrap();
     }

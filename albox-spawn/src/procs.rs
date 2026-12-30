@@ -41,9 +41,18 @@ pub trait Os {
     /// Non-blocking reap of exactly `pid`. `Some(status)` once it is gone:
     /// the exit code, or `128 + signal` when killed. Never waits for others.
     fn try_reap(&mut self, pid: i32) -> Option<i32>;
+    /// Start time (field 22 of `/proc/<pid>/stat`, clock ticks since boot), or `0` if unavailable.
+    fn start_time(&mut self, pid: i32) -> u64;
     /// Monotonic time.
     fn now(&mut self) -> Duration;
     fn sleep(&mut self, d: Duration);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveProc {
+    pub id: String,
+    pub pid: i32,
+    pub start_time: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +66,7 @@ pub struct Exited {
 struct Slot {
     id: String,
     pid: i32,
+    start_time: u64,
 }
 
 #[derive(Debug)]
@@ -88,11 +98,27 @@ impl Procs {
         self.slots.is_empty()
     }
 
-    pub fn add(&mut self, id: &str, pid: i32) {
+    pub fn add(&mut self, id: &str, pid: i32, start_time: u64) {
         self.slots.push(Slot {
             id: id.to_owned(),
             pid,
+            start_time,
         });
+    }
+
+    pub fn has_id(&self, id: &str) -> bool {
+        self.slots.iter().any(|s| s.id == id)
+    }
+
+    pub fn list(&self) -> Vec<LiveProc> {
+        self.slots
+            .iter()
+            .map(|s| LiveProc {
+                id: s.id.clone(),
+                pid: s.pid,
+                start_time: s.start_time,
+            })
+            .collect()
     }
 
     /// Reap every slot that has exited; the slot is freed with the reap.
@@ -256,6 +282,23 @@ impl Os for RealOs {
         }
     }
 
+    fn start_time(&mut self, pid: i32) -> u64 {
+        if pid <= 0 {
+            return 0;
+        }
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return 0;
+        };
+        let Some(end) = text.rfind(')') else {
+            return 0;
+        };
+        text[end + 1..]
+            .split_whitespace()
+            .nth(19)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
     fn now(&mut self) -> Duration {
         self.t0.elapsed()
     }
@@ -276,6 +319,7 @@ pub(crate) mod tests {
         pub clock: Duration,
         pub alive: HashMap<i32, i32>, // pid -> signal that kills it
         pub gone: HashMap<i32, i32>,  // pid -> status, waiting to be reaped
+        pub start_times: HashMap<i32, u64>,
         pub sent: Vec<(Duration, i32, i32)>,
     }
 
@@ -296,6 +340,9 @@ pub(crate) mod tests {
         fn try_reap(&mut self, pid: i32) -> Option<i32> {
             self.gone.remove(&pid)
         }
+        fn start_time(&mut self, pid: i32) -> u64 {
+            self.start_times.get(&pid).copied().unwrap_or(0)
+        }
         fn now(&mut self) -> Duration {
             self.clock
         }
@@ -310,8 +357,8 @@ pub(crate) mod tests {
         os.app(10, libc::SIGKILL);
         os.app(11, libc::SIGKILL);
         let mut p = Procs::new(2);
-        p.add("a", 10);
-        p.add("launcher", 11);
+        p.add("a", 10, 1);
+        p.add("launcher", 11, 2);
         let mut seen = Vec::new();
         assert_eq!(
             p.terminate_id(&mut os, "a", &mut |e| seen.push(e)),
@@ -341,7 +388,7 @@ pub(crate) mod tests {
         let mut os = FakeOs::default();
         os.app(11, libc::SIGTERM);
         let mut p = Procs::new(1);
-        p.add("launcher", 11);
+        p.add("launcher", 11, 2);
         assert_eq!(
             p.terminate_id(&mut os, "missing", &mut |_| panic!("unexpected exit")),
             Err(UnknownId)
@@ -357,9 +404,9 @@ pub(crate) mod tests {
         os.app(11, 0);
         os.app(12, libc::SIGTERM);
         let mut p = Procs::new(3);
-        p.add("a", 10);
-        p.add("a", 11);
-        p.add("launcher", 12);
+        p.add("a", 10, 1);
+        p.add("a", 11, 2);
+        p.add("launcher", 12, 3);
         let mut seen = Vec::new();
         assert_eq!(
             p.terminate_id(&mut os, "a", &mut |e| seen.push(e)),
@@ -384,8 +431,8 @@ pub(crate) mod tests {
         os.gone.insert(10, 0);
         os.gone.insert(11, 0);
         let mut p = Procs::new(2);
-        p.add("a", 10);
-        p.add("b", 11);
+        p.add("a", 10, 1);
+        p.add("b", 11, 2);
         let mut seen = Vec::new();
         assert_eq!(
             p.terminate_id(&mut os, "a", &mut |e| seen.push(e)),
@@ -404,9 +451,9 @@ pub(crate) mod tests {
         os.app(11, libc::SIGKILL); // ignores SIGTERM
         os.app(12, libc::SIGKILL);
         let mut p = Procs::new(4);
-        p.add("a", 10);
-        p.add("b", 11);
-        p.add("c", 12);
+        p.add("a", 10, 1);
+        p.add("b", 11, 2);
+        p.add("c", 12, 3);
         let mut seen = Vec::new();
         p.terminate(&mut os, STOP_GRACE, &mut |e| seen.push(e))
             .unwrap();
@@ -447,7 +494,7 @@ pub(crate) mod tests {
         let mut os = FakeOs::default();
         os.app(10, libc::SIGKILL);
         let mut p = Procs::new(1);
-        p.add("a", 10);
+        p.add("a", 10, 1);
         p.terminate(&mut os, Duration::ZERO, &mut |_| {}).unwrap();
         assert_eq!(os.sent, [(Duration::ZERO, 10, libc::SIGKILL)]);
     }
@@ -457,7 +504,7 @@ pub(crate) mod tests {
         let mut os = FakeOs::default();
         os.app(10, 0); // no signal kills it
         let mut p = Procs::new(1);
-        p.add("a", 10);
+        p.add("a", 10, 1);
         assert_eq!(p.terminate(&mut os, STOP_GRACE, &mut |_| {}), Err(Stuck));
         assert!(!p.is_empty());
         assert!(os.clock >= STOP_GRACE + KILL_WAIT);
@@ -475,8 +522,8 @@ pub(crate) mod tests {
     fn reap_frees_slot_and_cap_holds() {
         let mut os = FakeOs::default();
         let mut p = Procs::new(2);
-        p.add("a", 10);
-        p.add("b", 11);
+        p.add("a", 10, 1);
+        p.add("b", 11, 2);
         assert!(p.is_full());
         os.gone.insert(10, 3);
         let ex = p.reap(&mut os);
@@ -484,6 +531,42 @@ pub(crate) mod tests {
         assert_eq!((ex[0].id.as_str(), ex[0].pid, ex[0].status), ("a", 10, 3));
         assert!(!p.is_full());
         assert!(p.reap(&mut os).is_empty());
+    }
+
+    #[test]
+    fn real_os_start_time_reads_proc_stat_and_rejects_invalid_pid() {
+        let mut os = RealOs::new();
+        assert_eq!(os.start_time(0), 0);
+        assert_eq!(os.start_time(-1), 0);
+        let me = std::process::id() as i32;
+        assert!(os.start_time(me) > 0, "expected non-zero start_time for self");
+    }
+
+    #[test]
+    fn list_and_has_id_report_live_slots() {
+        let mut p = Procs::new(2);
+        assert!(!p.has_id("a"));
+        assert!(p.list().is_empty());
+        p.add("a", 10, 42);
+        p.add("b", 11, 99);
+        assert!(p.has_id("a"));
+        assert!(p.has_id("b"));
+        assert!(!p.has_id("c"));
+        assert_eq!(
+            p.list(),
+            [
+                LiveProc {
+                    id: "a".into(),
+                    pid: 10,
+                    start_time: 42,
+                },
+                LiveProc {
+                    id: "b".into(),
+                    pid: 11,
+                    start_time: 99,
+                },
+            ]
+        );
     }
 
     /// A leader that exits leaves a background child in its group: `try_reap`

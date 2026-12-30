@@ -17,14 +17,14 @@ use albox_ipc::{
 };
 use serde_json::{json, Value};
 use spawn_core::AppId;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-pub const CONTROL_SOCKET: &str = "/run/albox-compositor/control.sock";
+pub const COMPOSITOR_ID: &str = "com.albox.system.compositor";
 pub const BUS_SOCKET: &str = "/run/albox/ipc-broker.sock";
 pub const SPAWN_SOCKET: &str = "/run/albox-spawn/spawn.sock";
 pub const BUS_WAIT: Duration = Duration::from_secs(10);
@@ -33,11 +33,12 @@ pub const BUS_RECONNECT_MAX: Duration = Duration::from_secs(2);
 const BUS_RECONNECT_SLICE: Duration = Duration::from_millis(25);
 const BUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const BUS_CLOSED_RESTART_DELAY: Duration = Duration::from_secs(1);
+const ADOPT_RETRY_DELAY: Duration = Duration::from_millis(250);
+const ADOPT_ABSENT_RETRY: Duration = Duration::from_secs(1);
 pub const REGISTRY_BUDGET: Duration = Duration::from_secs(10);
 pub const SPAWN_ACK_TIMEOUT: Duration = Duration::from_secs(30);
-const IO_TIMEOUT: Duration = Duration::from_secs(2);
+pub const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_DELAY: Duration = Duration::from_millis(50);
-const POLL_TIMEOUT: Duration = Duration::from_millis(50);
 const REGISTRY_TRY: Duration = Duration::from_millis(300);
 const REGISTRY_RETRY: Duration = Duration::from_millis(200);
 pub const LAUNCHER_BACKOFF: [Duration; 3] = [
@@ -49,12 +50,65 @@ pub const LAUNCHER_FAST_FAILURE_UPTIME: Duration = Duration::from_secs(10);
 pub const LAUNCHER_CRASH_WINDOW: Duration = Duration::from_secs(60);
 pub const LAUNCHER_CRASH_LIMIT: usize = 3;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompositorClient {
+    pub label: String,
+    pub kind: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompositorClients {
+    pub epoch: u64,
+    pub clients: Vec<CompositorClient>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnProc {
+    pub id: AppId,
+    pub pid: i32,
+    pub start_time: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BusNotice {
+    Connected {
+        generation: u64,
+    },
+    PeerState {
+        id: String,
+        present: bool,
+        instance_id: u64,
+    },
+}
+
+/// Tracks the latest `(instance_id, present)` state observed for a watched peer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PeerTracker {
+    instance_id: u64,
+    pub present: bool,
+}
+impl PeerTracker {
+    pub fn reset(&mut self) {
+        self.instance_id = 0;
+        self.present = false;
+    }
+    /// Returns `true` only when a newer peer instance is reported present.
+    pub fn update(&mut self, instance_id: u64, present: bool) -> bool {
+        if instance_id > self.instance_id {
+            self.instance_id = instance_id;
+            self.present = present;
+            present
+        } else if instance_id == self.instance_id {
+            if !present {
+                self.present = false;
+            }
+            false
+        } else {
+            false
+        }
+    }
+}
+
 /// Injectable peer interfaces keep lifecycle ordering testable without root.
 pub trait ControlPeer {
-    fn ready(&mut self) -> Result<u64, String>;
-    fn poll_ready(&mut self) -> Result<Option<u64>, String> {
-        self.ready().map(Some)
-    }
+    fn list_clients(&mut self) -> Result<CompositorClients, String>;
     fn mint_client(&mut self, label: &str, kind: &str) -> Result<OwnedFd, String>;
     fn activate_app(&mut self, _id: &str) -> Result<(), String> {
         Err("activate_unavailable".into())
@@ -75,6 +129,7 @@ pub struct Exited {
     pub status: i32,
 }
 pub trait SpawnPeer {
+    fn list(&mut self) -> Result<Vec<SpawnProc>, String>;
     fn stop(&mut self, id: &AppId) -> Result<(), String>;
     fn stop_all(&mut self) -> Result<(), String>;
     fn spawn(&mut self, id: &AppId, fd: &OwnedFd) -> Result<i32, String>;
@@ -83,142 +138,80 @@ pub trait SpawnPeer {
     }
 }
 
-/// The compositor control connection.
-///
-/// A request that timed out leaves its reply on the way. Such a late reply is
-/// dropped when it arrives, so it cannot be taken for a protocol error, which
-/// would end the connection and restart the launcher with every app.
-pub struct IpcControl {
-    conn: Connection,
-    next_id: u64,
-    /// The last request that was sent, while its reply is still missing.
-    unanswered: Option<u64>,
-    /// A ready event that came while a reply was awaited.
-    ready: Option<u64>,
+/// Compositor control over the shared IPC broker connection.
+#[derive(Clone)]
+pub struct BusControl {
+    bus: Bus,
+    timeout: Duration,
 }
-impl IpcControl {
-    pub fn connect(path: &Path) -> Result<Self, String> {
-        let stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
-        Ok(Self {
-            conn: Connection::new(stream, IO_TIMEOUT).map_err(|e| e.to_string())?,
-            next_id: 1,
-            unanswered: None,
-            ready: None,
-        })
+impl BusControl {
+    pub fn new(bus: Bus, timeout: Duration) -> Self {
+        Self { bus, timeout }
     }
 }
-impl ControlPeer for IpcControl {
-    fn ready(&mut self) -> Result<u64, String> {
-        self.wait_ready(IO_TIMEOUT)?
-            .ok_or_else(|| IpcError::Timeout.to_string())
+fn map_control_error(err: IpcError) -> String {
+    match err {
+        IpcError::Remote { code, .. } => code,
+        IpcError::Timeout => IpcError::Timeout.to_string(),
+        IpcError::Closed => "bus_closed".into(),
+        other => other.to_string(),
     }
-    fn poll_ready(&mut self) -> Result<Option<u64>, String> {
-        self.wait_ready(POLL_TIMEOUT)
+}
+fn parse_compositor_clients(payload: &Value) -> Result<CompositorClients, String> {
+    let obj = payload.as_object().ok_or("compositor_bad_reply")?;
+    let epoch = obj
+        .get("epoch")
+        .and_then(Value::as_u64)
+        .ok_or("compositor_bad_reply")?;
+    let arr = obj
+        .get("clients")
+        .and_then(Value::as_array)
+        .ok_or("compositor_bad_reply")?;
+    let mut clients = Vec::with_capacity(arr.len());
+    for item in arr {
+        let o = item.as_object().ok_or("compositor_bad_reply")?;
+        let label = o
+            .get("label")
+            .and_then(Value::as_str)
+            .ok_or("compositor_bad_reply")?
+            .to_owned();
+        let kind = o
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or("compositor_bad_reply")?
+            .to_owned();
+        clients.push(CompositorClient { label, kind });
+    }
+    Ok(CompositorClients { epoch, clients })
+}
+impl ControlPeer for BusControl {
+    fn list_clients(&mut self) -> Result<CompositorClients, String> {
+        let reply = self
+            .bus
+            .request_json(COMPOSITOR_ID, "list_clients", json!({}), self.timeout)
+            .map_err(map_control_error)?;
+        parse_compositor_clients(&reply.payload)
     }
     fn mint_client(&mut self, label: &str, kind: &str) -> Result<OwnedFd, String> {
-        self.request("mint_client", json!({"label":label,"kind":kind}))?
-            .fd
-            .ok_or_else(|| "missing_client_fd".into())
+        let payload = json!({"label": label, "kind": kind});
+        let first = self
+            .bus
+            .request_with_fd(COMPOSITOR_ID, "mint_client", payload.clone(), self.timeout);
+        let received = match first {
+            Err(IpcError::Remote { ref code, .. }) if code == "fd_limit" => self
+                .bus
+                .request_with_fd(COMPOSITOR_ID, "mint_client", payload, self.timeout)
+                .map_err(map_control_error)?,
+            other => other.map_err(map_control_error)?,
+        };
+        received.fd.ok_or_else(|| "missing_client_fd".into())
     }
     fn activate_app(&mut self, id: &str) -> Result<(), String> {
-        self.request("activate_app", json!({"label":id})).map(drop)
+        self.bus
+            .request_json(COMPOSITOR_ID, "activate_app", json!({"label": id}), self.timeout)
+            .map(drop)
+            .map_err(map_control_error)
     }
-}
-impl IpcControl {
-    fn wait_ready(&mut self, wait: Duration) -> Result<Option<u64>, String> {
-        let deadline = Instant::now() + wait;
-        while self.ready.is_none() && self.wait_readable(deadline)? {
-            if let Some(reply) = self.read_frame()? {
-                log_late_reply(&reply.message);
-            }
-        }
-        Ok(self.ready.take())
-    }
-    /// Send one request and wait for its reply. The compositor answers in
-    /// order, so replies still missing from earlier requests are read first.
-    fn request(&mut self, op: &str, payload: Value) -> Result<Received, String> {
-        let deadline = Instant::now() + IO_TIMEOUT;
-        while self.unanswered.is_some() {
-            let late = self.next_reply(deadline)?;
-            log_late_reply(&late.message);
-        }
-        let id = self.next_id;
-        self.next_id += 1;
-        send_message(
-            self.conn.stream(),
-            Message::new(Kind::Request, id, op, payload),
-            MAX_REQUEST_LEN,
-            None,
-            Deadline::after(deadline.saturating_duration_since(Instant::now())),
-        )
-        .map_err(|e| e.to_string())?;
-        self.unanswered = Some(id);
-        let reply = self.next_reply(deadline)?;
-        if reply.message.kind != Kind::Reply {
-            return Err(error_code(&reply.message));
-        }
-        Ok(reply)
-    }
-    fn next_reply(&mut self, deadline: Instant) -> Result<Received, String> {
-        while self.wait_readable(deadline)? {
-            if let Some(reply) = self.read_frame()? {
-                return Ok(reply);
-            }
-        }
-        Err(IpcError::Timeout.to_string())
-    }
-    /// Wait for the start of a frame, so that a short wait never gives up in
-    /// the middle of one and loses the frame boundary.
-    fn wait_readable(&self, deadline: Instant) -> Result<bool, String> {
-        let mut pollfd = libc::pollfd {
-            fd: self.conn.stream().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let ms = left.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
-            // SAFETY: poll receives one valid descriptor and initialized pollfd.
-            let result = unsafe { libc::poll(&mut pollfd, 1, ms) };
-            if result >= 0 {
-                return Ok(result > 0);
-            }
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(error.to_string());
-            }
-        }
-    }
-    /// Read one frame. A ready event is kept in `self.ready`; the reply to the
-    /// unanswered request is returned. Anything else is a protocol error.
-    fn read_frame(&mut self) -> Result<Option<Received>, String> {
-        let received = recv_message(
-            self.conn.stream(),
-            MAX_REPLY_LEN,
-            Deadline::after(self.conn.timeout),
-        )
-        .map_err(|e| e.to_string())?;
-        let message = &received.message;
-        match message.kind {
-            Kind::Event if message.op == "ready" => {
-                let epoch = message.payload.get("epoch").and_then(Value::as_u64);
-                self.ready = Some(epoch.ok_or("bad_ready_epoch")?);
-                Ok(None)
-            }
-            Kind::Event => Err("control_not_ready".into()),
-            Kind::Reply | Kind::Error if self.unanswered == Some(message.id) => {
-                self.unanswered = None;
-                Ok(Some(received))
-            }
-            _ => Err("control_protocol_error".into()),
-        }
-    }
-}
-fn log_late_reply(message: &Message) {
-    eprintln!(
-        "DISPATCHER_CONTROL_LATE_REPLY op={} id={}",
-        message.op, message.id
-    );
 }
 
 fn is_fatal_connect_error(err: &IpcError) -> bool {
@@ -389,12 +382,53 @@ impl Bus {
             .send_event(to, op, payload)
             .map_err(BusSendError::Transport)
     }
-    fn request_for_registry(&self, timeout: Duration) -> Result<Message, IpcError> {
+    fn request_json(
+        &self,
+        to: &str,
+        op: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Message, IpcError> {
         let mut inner = self.0.lock().map_err(|_| IpcError::Closed)?;
         if !inner.client.is_connected() {
             return Err(IpcError::Closed);
         }
-        inner.client.request(
+        inner.client.request(to, op, payload, timeout)
+    }
+    fn request_with_fd(
+        &self,
+        to: &str,
+        op: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Received, IpcError> {
+        let mut inner = self.0.lock().map_err(|_| IpcError::Closed)?;
+        if !inner.client.is_connected() {
+            return Err(IpcError::Closed);
+        }
+        inner.client.request_with_fd(to, op, payload, timeout)
+    }
+    pub fn watch_peer(&self, target_id: &str, timeout: Duration) -> Result<(bool, u64), IpcError> {
+        let reply = self.request_json(
+            albox_ipc::broker::BROKER_ID,
+            "watch_peer",
+            json!({"id": target_id}),
+            timeout,
+        )?;
+        let bad = || IpcError::Remote {
+            code: "bad_reply".into(),
+            message: "watch_peer".into(),
+        };
+        let obj = reply.payload.as_object().ok_or_else(bad)?;
+        let present = obj.get("present").and_then(Value::as_bool).ok_or_else(bad)?;
+        let instance_id = obj
+            .get("instance_id")
+            .and_then(Value::as_u64)
+            .ok_or_else(bad)?;
+        Ok((present, instance_id))
+    }
+    fn request_for_registry(&self, timeout: Duration) -> Result<Message, IpcError> {
+        self.request_json(
             "com.albox.system.registry",
             "get",
             json!({"key":"system.boot.launcher_app_id"}),
@@ -463,6 +497,7 @@ pub struct IpcSpawn {
     path: PathBuf,
     timeout: Duration,
     connection: Option<Connection>,
+    connection_lost: bool,
     next_id: u64,
     events: VecDeque<Exited>,
 }
@@ -472,8 +507,14 @@ impl IpcSpawn {
             path,
             timeout,
             connection: None,
+            connection_lost: false,
             next_id: 1,
             events: VecDeque::new(),
+        }
+    }
+    fn drop_connection(&mut self) {
+        if self.connection.take().is_some() {
+            self.connection_lost = true;
         }
     }
     fn connect(&mut self) -> Result<&mut Connection, String> {
@@ -492,7 +533,7 @@ impl IpcSpawn {
     ) -> Result<Received, String> {
         let result = self.request_frame(op, payload, fd);
         if result.is_err() {
-            self.connection = None;
+            self.drop_connection();
         }
         result
     }
@@ -530,6 +571,10 @@ impl IpcSpawn {
         }
     }
     fn drain_events(&mut self) -> Result<(), String> {
+        if self.connection_lost {
+            self.connection_lost = false;
+            return Err("spawn_disconnected".into());
+        }
         let Some(conn) = self.connection.as_mut() else {
             return Ok(());
         };
@@ -586,6 +631,44 @@ fn parse_exited(received: Received) -> Result<Exited, String> {
 }
 
 impl SpawnPeer for IpcSpawn {
+    fn list(&mut self) -> Result<Vec<SpawnProc>, String> {
+        let reply = self.request("list", json!({}), None)?;
+        self.connection_lost = false;
+        if reply.message.kind != Kind::Reply {
+            return Err(error_code(&reply.message));
+        }
+        let arr = reply
+            .message
+            .payload
+            .get("procs")
+            .and_then(Value::as_array)
+            .ok_or("spawn_bad_reply")?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let obj = item.as_object().ok_or("spawn_bad_reply")?;
+            let id_str = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or("spawn_bad_reply")?;
+            let id = AppId::parse(id_str.as_bytes()).map_err(|_| "spawn_bad_reply")?;
+            let pid = obj
+                .get("pid")
+                .and_then(Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok())
+                .filter(|&p| p > 0)
+                .ok_or("spawn_bad_reply")?;
+            let start_time = obj
+                .get("start_time")
+                .and_then(Value::as_u64)
+                .ok_or("spawn_bad_reply")?;
+            out.push(SpawnProc {
+                id,
+                pid,
+                start_time,
+            });
+        }
+        Ok(out)
+    }
     fn stop(&mut self, id: &AppId) -> Result<(), String> {
         let reply = self.request("stop", json!({"id": id.as_str()}), None)?;
         if reply.message.kind == Kind::Reply {
@@ -618,6 +701,7 @@ impl SpawnPeer for IpcSpawn {
     fn poll_exited(&mut self) -> Result<Vec<Exited>, String> {
         if let Err(error) = self.drain_events() {
             self.connection = None;
+            self.connection_lost = false;
             return Err(error);
         }
         Ok(self.events.drain(..).collect())
@@ -775,6 +859,7 @@ pub struct DispatcherState<C, S> {
     launcher: Option<RunningLauncher>,
     last_launcher_id: Option<AppId>,
     restart_at: Option<Instant>,
+    restart_is_crash_retry: bool,
     supervisor: LauncherSupervisor,
     events: EventLog,
 }
@@ -891,6 +976,7 @@ impl<C, S> DispatcherState<C, S> {
             launcher: None,
             last_launcher_id: None,
             restart_at: None,
+            restart_is_crash_retry: false,
             supervisor: LauncherSupervisor::default(),
             events: EventLog::new(event_epoch(), 128),
         }
@@ -1072,6 +1158,12 @@ impl LauncherFailureInfo {
             detail: Some(detail),
         }
     }
+    fn spawn(code: String) -> Self {
+        Self {
+            reason: code.clone(),
+            detail: Some(code),
+        }
+    }
     /// The compositor was too slow, which says nothing about the launcher.
     fn control_timeout(&self) -> bool {
         self.detail.as_deref().is_some_and(is_timeout)
@@ -1085,70 +1177,6 @@ impl LauncherFailureInfo {
             None => format!("DISPATCHER_LAUNCHER_FAILED reason={}", self.reason),
         }
     }
-}
-
-fn start_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
-    state: &mut DispatcherState<C, S>,
-    registry: &mut R,
-    registry_budget: Duration,
-    spawn_timeout: Duration,
-) -> Result<AppId, LauncherFailureInfo> {
-    state.launcher = None;
-    state.events = EventLog::new(event_epoch(), 128);
-    state.slots.clear();
-    state.slot_pids.clear();
-    sync_live_launcher(state);
-    state.pids.lock().unwrap().clear();
-    state
-        .spawn
-        .stop_all()
-        .map_err(|_| LauncherFailureInfo::new("stop_all_failed"))?;
-    state
-        .spawn
-        .poll_exited()
-        .map_err(|_| LauncherFailureInfo::new("spawn_events_failed"))?;
-    state.restart_at = None;
-    let id_text = registry_id(registry, registry_budget).map_err(LauncherFailureInfo::new)?;
-    let id = AppId::parse(id_text.as_bytes())
-        .map_err(|_| LauncherFailureInfo::new("registry_corrupt"))?;
-    if state.catalog.find(id.as_str()).is_none() {
-        return Err(LauncherFailureInfo::new("unknown_launcher_id"));
-    }
-    let control = state
-        .control
-        .as_mut()
-        .ok_or_else(|| LauncherFailureInfo::new("control_disconnected"))?;
-    let fd = control
-        .mint_client(id.as_str(), "launcher")
-        .map_err(LauncherFailureInfo::mint_client)?;
-    let started = Instant::now();
-    let pid = state.spawn.spawn(&id, &fd).map_err(|e| {
-        LauncherFailureInfo::new(if started.elapsed() >= spawn_timeout {
-            "spawn_timeout"
-        } else {
-            &e
-        })
-    })?;
-    if started.elapsed() > spawn_timeout {
-        return Err(LauncherFailureInfo::new("spawn_timeout"));
-    }
-    state.slots.push(id.clone());
-    state.slot_pids.insert(id.clone(), pid);
-    record_pid(state, &id, pid);
-    push_app_state(
-        state,
-        AppStateData::Started {
-            id: id.as_str().to_owned(),
-            pid: i64::from(pid),
-        },
-    );
-    state.launcher = Some(RunningLauncher {
-        id: id.clone(),
-        pid,
-        started: Instant::now(),
-    });
-    sync_live_launcher(state);
-    Ok(id)
 }
 
 fn restart_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
@@ -1175,14 +1203,14 @@ fn restart_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
         .map_err(LauncherFailureInfo::mint_client)?;
     let started = Instant::now();
     let pid = state.spawn.spawn(&id, &fd).map_err(|e| {
-        LauncherFailureInfo::new(if started.elapsed() >= spawn_timeout {
-            "spawn_timeout"
+        LauncherFailureInfo::spawn(if started.elapsed() >= spawn_timeout {
+            "spawn_timeout".into()
         } else {
-            &e
+            e
         })
     })?;
     if started.elapsed() > spawn_timeout {
-        return Err(LauncherFailureInfo::new("spawn_timeout"));
+        return Err(LauncherFailureInfo::spawn("spawn_timeout".into()));
     }
     state.slots.push(id.clone());
     state.slot_pids.insert(id.clone(), pid);
@@ -1215,12 +1243,14 @@ fn handle_launcher_exit<C: ControlPeer, S: SpawnPeer, L: FnMut(&str)>(
     match failure {
         LauncherFailure::CrashLoop => {
             state.restart_at = None;
+            state.restart_is_crash_retry = false;
             on_log(&format!(
                 "DISPATCHER_LAUNCHER_CRASH_LOOP id={id} reason=launcher-crash-loop"
             ));
         }
         LauncherFailure::RestartAfter(delay) => {
             state.restart_at = Some(Instant::now() + delay);
+            state.restart_is_crash_retry = true;
             on_log(&format!(
                 "DISPATCHER_LAUNCHER_RESTART id={id} delay_ms={}",
                 delay.as_millis()
@@ -1233,30 +1263,10 @@ fn handle_launcher_exit<C: ControlPeer, S: SpawnPeer, L: FnMut(&str)>(
 fn process_exited<C: ControlPeer, S: SpawnPeer, L: FnMut(&str)>(
     state: &mut DispatcherState<C, S>,
     on_log: &mut L,
-) -> Result<(), String> {
-    let events = match state.spawn.poll_exited() {
-        Ok(events) => events,
-        Err(error) => {
-            let launcher = state.launcher.take();
-            state.events = EventLog::new(event_epoch(), 128);
-            state.slots.clear();
-            state.slot_pids.clear();
-            sync_live_launcher(state);
-            state.pids.lock().unwrap().clear();
-            if let Some(launcher) = launcher {
-                handle_launcher_exit(
-                    state,
-                    state.supervisor.now(),
-                    launcher.started.elapsed(),
-                    launcher.id.as_str(),
-                    on_log,
-                );
-            }
-            return Err(error);
-        }
-    };
-    for event in events {
-        albox_ipc::debuglog::debug_line(DEBUG_LOG, "DISPATCHER_APP_EXIT", app_exit_fields(&event));
+) -> Result<Vec<Exited>, String> {
+    let events = state.spawn.poll_exited()?;
+    for event in &events {
+        albox_ipc::debuglog::debug_line(DEBUG_LOG, "DISPATCHER_APP_EXIT", app_exit_fields(event));
         if state
             .pids
             .lock()
@@ -1303,7 +1313,163 @@ fn process_exited<C: ControlPeer, S: SpawnPeer, L: FnMut(&str)>(
             );
         }
     }
+    Ok(events)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AdoptError {
+    SpawnList(String),
+    CompositorList(String),
+    ControlDisconnected,
+    SpawnPoll(String),
+}
+impl std::fmt::Display for AdoptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AdoptError::SpawnList(e) => write!(f, "spawn list: {e}"),
+            AdoptError::CompositorList(e) => write!(f, "compositor list_clients: {e}"),
+            AdoptError::ControlDisconnected => write!(f, "control disconnected"),
+            AdoptError::SpawnPoll(e) => write!(f, "spawn poll_exited: {e}"),
+        }
+    }
+}
+
+/// Reconcile dispatcher state with live `albox-spawn` and compositor state.
+/// Never starts a launcher and never calls `stop_all()`.
+fn adopt_state<C: ControlPeer, S: SpawnPeer, L: FnMut(&str)>(
+    state: &mut DispatcherState<C, S>,
+    on_log: &mut L,
+) -> Result<(), AdoptError> {
+    // Step 1: hard gate on both lists succeeding.
+    let procs = state.spawn.list().map_err(AdoptError::SpawnList)?;
+    let compositor = state
+        .control
+        .as_mut()
+        .ok_or(AdoptError::ControlDisconnected)?
+        .list_clients()
+        .map_err(AdoptError::CompositorList)?;
+    // Step 2: drain reaped exits before diffing so dead procs are not resurrected.
+    let drained = process_exited(state, on_log).map_err(AdoptError::SpawnPoll)?;
+    let exited_keys: HashSet<(AppId, i32)> = drained.into_iter().map(|e| (e.id, e.pid)).collect();
+
+    // Step 3: filter, diff, and apply.
+    let comp_by_label: HashMap<&str, &CompositorClient> = compositor
+        .clients
+        .iter()
+        .map(|c| (c.label.as_str(), c))
+        .collect();
+    let mut filtered_procs = Vec::new();
+    let mut spawn_by_id: HashMap<&str, &SpawnProc> = HashMap::new();
+    for proc in &procs {
+        if exited_keys.contains(&(proc.id.clone(), proc.pid)) {
+            continue;
+        }
+        filtered_procs.push(proc);
+    }
+    for proc in &filtered_procs {
+        spawn_by_id.insert(proc.id.as_str(), proc);
+    }
+
+    let mut new_slots = Vec::new();
+    let mut new_slot_pids = HashMap::new();
+    let mut new_pids = HashMap::new();
+    let mut new_launcher: Option<RunningLauncher> = None;
+
+    for proc in &filtered_procs {
+        if let Some(client) = comp_by_label.get(proc.id.as_str()) {
+            new_slots.push(proc.id.clone());
+            new_slot_pids.insert(proc.id.clone(), proc.pid);
+            if client.kind == "launcher" && new_launcher.is_none() {
+                let started = state
+                    .launcher
+                    .as_ref()
+                    .filter(|l| l.id == proc.id && l.pid == proc.pid)
+                    .map_or_else(Instant::now, |l| l.started);
+                new_launcher = Some(RunningLauncher {
+                    id: proc.id.clone(),
+                    pid: proc.pid,
+                    started,
+                });
+            }
+            if state.catalog.find(proc.id.as_str()).is_some()
+                && proc.start_time > 0
+                && read_proc_starttime(proc.pid) == Some(proc.start_time)
+            {
+                new_pids.insert(
+                    proc.pid,
+                    PidIdentity {
+                        app_id: proc.id.clone(),
+                        start_time: proc.start_time,
+                    },
+                );
+            } else {
+                on_log(&format!(
+                    "DISPATCHER_ADOPT_PID_OMITTED id={} pid={} start_time={}",
+                    proc.id.as_str(),
+                    proc.pid,
+                    proc.start_time
+                ));
+            }
+        } else {
+            // Orphan in albox-spawn with no compositor client: stop only that app.
+            if let Err(e) = state.spawn.stop(&proc.id) {
+                on_log(&format!(
+                    "DISPATCHER_ADOPT_STOP_FAILED id={} error={e}",
+                    proc.id.as_str()
+                ));
+            }
+        }
+    }
+
+    let old_slot_pids = std::mem::take(&mut state.slot_pids);
+    for (id, pid) in &old_slot_pids {
+        if new_slot_pids.get(id) != Some(pid) && !exited_keys.contains(&(id.clone(), *pid)) {
+            push_app_state(
+                state,
+                AppStateData::Exited {
+                    id: id.as_str().to_owned(),
+                    pid: i64::from(*pid),
+                    status: -1,
+                },
+            );
+        }
+    }
+    for (id, pid) in &new_slot_pids {
+        if old_slot_pids.get(id) != Some(pid) {
+            push_app_state(
+                state,
+                AppStateData::Started {
+                    id: id.as_str().to_owned(),
+                    pid: i64::from(*pid),
+                },
+            );
+        }
+    }
+
+    state.slots = new_slots;
+    state.slot_pids = new_slot_pids;
+    *state.pids.lock().unwrap() = new_pids;
+    state.launcher = new_launcher;
+    sync_live_launcher(state);
+
+    // Step 4: arm launcher start without launching here.
+    if state.launcher.is_some() {
+        state.restart_at = None;
+        state.restart_is_crash_retry = false;
+    } else if state.supervisor.enabled() && state.restart_at.is_none() {
+        state.restart_at = Some(Instant::now());
+        state.restart_is_crash_retry = false;
+    }
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RestartOutcome {
+    Idle,
+    Started,
+    RetryAfter,
+    NeedsAdopt(Duration),
+    Permanent,
 }
 
 fn try_scheduled_restart<C, S, R, L>(
@@ -1313,7 +1479,8 @@ fn try_scheduled_restart<C, S, R, L>(
     spawn_timeout: Duration,
     now_elapsed: Duration,
     mut on_log: L,
-) -> bool
+    last_log: &mut Option<String>,
+) -> RestartOutcome
 where
     C: ControlPeer,
     S: SpawnPeer,
@@ -1321,45 +1488,80 @@ where
     L: FnMut(&str),
 {
     if !state.supervisor.enabled() || state.restart_at.is_none_or(|at| Instant::now() < at) {
-        return false;
+        return RestartOutcome::Idle;
     }
     state.restart_at = None;
-    if let Err(failure) = restart_launcher_state(state, registry, registry_budget, spawn_timeout) {
-        on_log(&failure.log_line());
-        if failure.control_timeout() {
-            state.restart_at = Some(Instant::now() + LAUNCHER_BACKOFF[0]);
-            return true;
+    let err = match restart_launcher_state(state, registry, registry_budget, spawn_timeout) {
+        Ok(_) => {
+            *last_log = None;
+            state.restart_is_crash_retry = false;
+            return RestartOutcome::Started;
         }
-        if failure.reason == "bus_closed" {
-            state.restart_at = Some(Instant::now() + BUS_CLOSED_RESTART_DELAY);
-            return true;
+        Err(failure) => failure,
+    };
+    let line = err.log_line();
+    let is_needs_adopt = (err.reason == "mint_client_failed"
+        && matches!(
+            err.detail.as_deref(),
+            Some(
+                "target_unavailable"
+                    | "bus_closed"
+                    | "control_disconnected"
+                    | "duplicate_label"
+                    | "launcher_exists"
+            )
+        ))
+        || matches!(err.reason.as_str(), "already_running" | "spawn_timeout");
+    if is_needs_adopt {
+        if last_log.as_deref() != Some(&line) {
+            on_log(&line);
+            *last_log = Some(line);
         }
-        let launcher_id = state
-            .launcher
-            .as_ref()
-            .map(|launcher| launcher.id.as_str().to_owned())
-            .or_else(|| {
-                state
-                    .last_launcher_id
-                    .as_ref()
-                    .map(|id| id.as_str().to_owned())
-            })
-            .unwrap_or_else(|| "unknown".to_owned());
-        handle_launcher_exit(
-            state,
-            now_elapsed,
-            Duration::ZERO,
-            &launcher_id,
-            &mut on_log,
-        );
+        return RestartOutcome::NeedsAdopt(ADOPT_RETRY_DELAY);
     }
-    true
+    on_log(&line);
+    *last_log = Some(line);
+    if err.control_timeout()
+        || (err.reason == "mint_client_failed" && err.detail.as_deref() == Some("fd_limit"))
+    {
+        state.restart_at = Some(Instant::now() + LAUNCHER_BACKOFF[0]);
+        return RestartOutcome::RetryAfter;
+    }
+    if err.reason == "bus_closed" {
+        state.restart_at = Some(Instant::now() + BUS_CLOSED_RESTART_DELAY);
+        return RestartOutcome::RetryAfter;
+    }
+    if !state.restart_is_crash_retry {
+        return RestartOutcome::Permanent;
+    }
+    let launcher_id = state
+        .launcher
+        .as_ref()
+        .map(|launcher| launcher.id.as_str().to_owned())
+        .or_else(|| {
+            state
+                .last_launcher_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned())
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
+    handle_launcher_exit(
+        state,
+        now_elapsed,
+        Duration::ZERO,
+        &launcher_id,
+        &mut on_log,
+    );
+    RestartOutcome::RetryAfter
 }
 
-/// Run one connection through ready epochs and idle polls, releasing the state lock between polls.
-pub fn run_until<C, S, R, F, Stop, Log>(
+/// Reconcile with live compositor/spawn state and supervise the launcher without stopping apps.
+#[allow(clippy::too_many_arguments)]
+pub fn run_until<C, S, R, F, W, Stop, Log>(
     state: &SharedState<C, S>,
     mut connect: F,
+    mut watch_peer: W,
+    notices: mpsc::Receiver<BusNotice>,
     registry: &mut R,
     registry_budget: Duration,
     spawn_timeout: Duration,
@@ -1370,134 +1572,136 @@ pub fn run_until<C, S, R, F, Stop, Log>(
     S: SpawnPeer,
     R: RegistryPeer,
     F: FnMut() -> Result<C, String>,
+    W: FnMut() -> Result<(bool, u64), IpcError>,
     Stop: FnMut() -> bool,
     Log: FnMut(&str),
 {
+    if let Ok(control) = connect() {
+        if let Ok(mut guard) = state.lock() {
+            guard.control = Some(control);
+            sync_live_launcher(&guard);
+        }
+    }
+    let mut tracker = PeerTracker::default();
+    let mut needs_watch = true;
+    let mut needs_adopt = true;
+    let mut next_watch_at = Instant::now();
+    let mut next_adopt_at = Instant::now();
+    let mut last_watch_error: Option<String> = None;
+    let mut last_adopt_error: Option<String> = None;
+    let mut last_restart_log: Option<String> = None;
+
     while !should_stop() {
-        let control = match connect() {
-            Ok(c) => c,
-            Err(e) => {
-                on_log(&format!("dispatcher control connect failed: {e}"));
-                std::thread::sleep(RETRY_DELAY);
-                continue;
+        while let Ok(notice) = notices.try_recv() {
+            match notice {
+                BusNotice::Connected { .. } => {
+                    tracker.reset();
+                    needs_watch = true;
+                    next_watch_at = Instant::now();
+                    needs_adopt = true;
+                    next_adopt_at = Instant::now();
+                }
+                BusNotice::PeerState {
+                    id,
+                    present,
+                    instance_id,
+                } if id == COMPOSITOR_ID => {
+                    if tracker.update(instance_id, present) {
+                        needs_adopt = true;
+                        next_adopt_at = Instant::now();
+                    }
+                }
+                BusNotice::PeerState { .. } => {}
             }
-        };
+        }
+        if needs_watch && Instant::now() >= next_watch_at {
+            match watch_peer() {
+                Ok((present, instance_id)) => {
+                    needs_watch = false;
+                    last_watch_error = None;
+                    if tracker.update(instance_id, present) {
+                        needs_adopt = true;
+                        next_adopt_at = Instant::now();
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("dispatcher watch_peer failed: {e}");
+                    if last_watch_error.as_deref() != Some(&msg) {
+                        on_log(&msg);
+                        last_watch_error = Some(msg);
+                    }
+                    next_watch_at = Instant::now() + ADOPT_RETRY_DELAY;
+                }
+            }
+        }
         {
             let mut guard = match state.lock() {
                 Ok(g) => g,
                 Err(_) => return,
             };
-            guard.control = Some(control);
-            sync_live_launcher(&guard);
-        }
-        let initial = {
-            let mut guard = match state.lock() {
-                Ok(g) => g,
-                Err(_) => return,
-            };
-            guard.control.as_mut().expect("control installed").ready()
-        };
-        let mut epoch = match initial {
-            Ok(e) => e,
-            Err(_) => {
-                if let Ok(mut g) = state.lock() {
-                    g.control = None;
-                    sync_live_launcher(&g);
+            if guard.control.is_none() {
+                if let Ok(control) = connect() {
+                    guard.control = Some(control);
+                    sync_live_launcher(&guard);
                 }
-                continue;
             }
-        };
-        loop {
-            if should_stop() {
-                break;
+            if let Err(e) = process_exited(&mut guard, &mut on_log) {
+                on_log(&format!("dispatcher spawn event failed: {e}"));
+                needs_adopt = true;
+                next_adopt_at = Instant::now();
             }
-            {
-                let mut guard = match state.lock() {
-                    Ok(g) => g,
-                    Err(_) => return,
-                };
-                if let Err(failure) =
-                    start_launcher_state(&mut guard, registry, registry_budget, spawn_timeout)
-                {
-                    on_log(&failure.log_line());
-                    // No app runs yet, so start over on a new connection.
-                    if failure.control_timeout() {
-                        break;
+            if needs_adopt && Instant::now() >= next_adopt_at {
+                match adopt_state(&mut guard, &mut on_log) {
+                    Ok(()) => {
+                        needs_adopt = false;
+                        last_adopt_error = None;
                     }
-                    if failure.reason == "bus_closed" && guard.supervisor.enabled() {
-                        guard.restart_at = Some(Instant::now() + BUS_CLOSED_RESTART_DELAY);
+                    Err(e) => {
+                        let msg = format!("dispatcher adopt failed: {e}");
+                        if last_adopt_error.as_deref() != Some(&msg) {
+                            on_log(&msg);
+                            last_adopt_error = Some(msg);
+                        }
+                        let delay = if tracker.present {
+                            ADOPT_RETRY_DELAY
+                        } else {
+                            ADOPT_ABSENT_RETRY
+                        };
+                        next_adopt_at = Instant::now() + delay;
                     }
                 }
             }
-            if should_stop() {
-                break;
-            }
-            let mut disconnected = false;
-            loop {
-                if should_stop() {
-                    break;
+            if !needs_adopt {
+                let now_elapsed = guard.supervisor.now();
+                if let RestartOutcome::NeedsAdopt(delay) = try_scheduled_restart(
+                    &mut guard,
+                    registry,
+                    registry_budget,
+                    spawn_timeout,
+                    now_elapsed,
+                    &mut on_log,
+                    &mut last_restart_log,
+                ) {
+                    needs_adopt = true;
+                    next_adopt_at = Instant::now() + delay;
                 }
-                let poll = {
-                    let mut guard = match state.lock() {
-                        Ok(g) => g,
-                        Err(_) => return,
-                    };
-                    if let Err(e) = process_exited(&mut guard, &mut on_log) {
-                        on_log(&format!("dispatcher spawn event failed: {e}"));
-                    }
-                    let now_elapsed = guard.supervisor.now();
-                    try_scheduled_restart(
-                        &mut guard,
-                        registry,
-                        registry_budget,
-                        spawn_timeout,
-                        now_elapsed,
-                        &mut on_log,
-                    );
-                    match guard.control.as_mut() {
-                        Some(control) => control.poll_ready(),
-                        None => Err("control disconnected".into()),
-                    }
-                };
-                match poll {
-                    Ok(None) => std::thread::sleep(RETRY_DELAY),
-                    Ok(Some(next)) if next == epoch => std::thread::sleep(RETRY_DELAY),
-                    Ok(Some(next)) => {
-                        epoch = next;
-                        break;
-                    }
-                    Err(_) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-            if should_stop() || disconnected {
-                break;
             }
         }
-        if let Ok(mut guard) = state.lock() {
-            guard.control = None;
-            sync_live_launcher(&guard);
-        }
+        std::thread::sleep(RETRY_DELAY);
     }
     if let Ok(mut guard) = state.lock() {
-        let _ = guard.spawn.stop_all();
-        guard.events = EventLog::new(event_epoch(), 128);
-        guard.slots.clear();
-        guard.slot_pids.clear();
-        guard.pids.lock().unwrap().clear();
-        guard.launcher = None;
-        guard.restart_at = None;
         guard.control = None;
         sync_live_launcher(&guard);
     }
 }
 
 /// Production reconnect loop.
-pub fn run<C, S, R, F, Stop>(
+#[allow(clippy::too_many_arguments)]
+pub fn run<C, S, R, F, W, Stop>(
     state: &SharedState<C, S>,
     connect: F,
+    watch_peer: W,
+    notices: mpsc::Receiver<BusNotice>,
     registry: &mut R,
     registry_budget: Duration,
     spawn_timeout: Duration,
@@ -1507,11 +1711,14 @@ pub fn run<C, S, R, F, Stop>(
     S: SpawnPeer,
     R: RegistryPeer,
     F: FnMut() -> Result<C, String>,
+    W: FnMut() -> Result<(bool, u64), IpcError>,
     Stop: FnMut() -> bool,
 {
     run_until(
         state,
         connect,
+        watch_peer,
+        notices,
         registry,
         registry_budget,
         spawn_timeout,
@@ -1902,6 +2109,7 @@ where
         bus,
         dispatcher,
         stop,
+        None,
         |line| eprintln!("{line}"),
         |line| eprintln!("{line}"),
         |_, _, _| {},
@@ -1918,13 +2126,28 @@ where
     C: ControlPeer + Send + 'static,
     S: SpawnPeer + Send + 'static,
 {
-    serve_bus_reconnecting_with_hooks(bus, dispatcher, stop, |line| eprintln!("{line}"))
+    serve_bus_reconnecting_with_notices(bus, dispatcher, stop, None)
+}
+
+/// Serve broker requests in a reconnect loop and forward connection / peer-state notices.
+pub fn serve_bus_reconnecting_with_notices<C, S>(
+    bus: Bus,
+    dispatcher: Dispatcher<C, S>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    notices: Option<mpsc::Sender<BusNotice>>,
+) -> Result<(), String>
+where
+    C: ControlPeer + Send + 'static,
+    S: SpawnPeer + Send + 'static,
+{
+    serve_bus_reconnecting_with_hooks(bus, dispatcher, stop, notices, |line| eprintln!("{line}"))
 }
 
 fn serve_bus_reconnecting_with_hooks<C, S>(
     bus: Bus,
     dispatcher: Dispatcher<C, S>,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    notices: Option<mpsc::Sender<BusNotice>>,
     mut on_log: impl FnMut(&str) + Send + 'static,
 ) -> Result<(), String>
 where
@@ -1937,6 +2160,9 @@ where
                 ReconnectStep::Connected { state, generation } => {
                     if state != ConnectState::AlreadyConnected {
                         on_log(&format!("DISPATCHER_BUS_RECONNECTED generation={generation}"));
+                        if let Some(tx) = &notices {
+                            let _ = tx.send(BusNotice::Connected { generation });
+                        }
                     }
                 }
                 ReconnectStep::Backoff(rem) => {
@@ -1982,6 +2208,7 @@ where
             bus.clone(),
             session_dispatcher,
             stop.clone(),
+            notices.clone(),
             |line| eprintln!("{line}"),
             |line| eprintln!("{line}"),
             |_, _, _| {},
@@ -2003,6 +2230,7 @@ fn serve_bus_with_hooks<C, S>(
     bus: Bus,
     dispatcher: Dispatcher<C, S>,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    notices: Option<mpsc::Sender<BusNotice>>,
     mut on_reader_log: impl FnMut(&str),
     mut on_worker_log: impl FnMut(&str) + Send + 'static,
     mut on_ingress: impl FnMut(&str, &str, &'static str),
@@ -2208,10 +2436,7 @@ where
                         }
                     }
                 }
-                if !(from == "root"
-                    || from.starts_with("com.albox.system.")
-                    || from.starts_with("com.albox.app."))
-                {
+                if !(from == "root" || from.starts_with("com.albox.app.")) {
                     match bus.reply_error_for_gen(
                         session_gen,
                         &req,
@@ -2280,6 +2505,25 @@ where
                     }
                 }
             }
+            Ok(ev)
+                if ev.kind == Kind::Event
+                    && ev.op == "peer_state"
+                    && ev.from.as_deref() == Some(albox_ipc::broker::BROKER_ID) =>
+            {
+                if let (Some(tx), Some(obj)) = (&notices, ev.payload.as_object()) {
+                    if let (Some(id), Some(present), Some(instance_id)) = (
+                        obj.get("id").and_then(Value::as_str),
+                        obj.get("present").and_then(Value::as_bool),
+                        obj.get("instance_id").and_then(Value::as_u64),
+                    ) {
+                        let _ = tx.send(BusNotice::PeerState {
+                            id: id.to_owned(),
+                            present,
+                            instance_id,
+                        });
+                    }
+                }
+            }
             Err(IpcError::Timeout) => std::thread::sleep(Duration::from_millis(5)),
             Err(e) => {
                 exit_err = Some(format!("bus closed: {e}"));
@@ -2312,6 +2556,37 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::os::unix::net::UnixStream;
+
+    fn connect_raw_root(path: &Path) -> UnixStream {
+        let stream = UnixStream::connect(path).unwrap();
+        let hello = Message::new(Kind::Request, 1, "hello", json!({"id": "root"}))
+            .with_to(albox_ipc::broker::BROKER_ID);
+        send_message(
+            &stream,
+            hello,
+            MAX_REQUEST_LEN,
+            None,
+            Deadline::after(Duration::from_secs(2)),
+        )
+        .unwrap();
+        let reply = recv_message(&stream, MAX_REPLY_LEN, Deadline::after(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(reply.message.kind, Kind::Reply, "{:?}", reply.message);
+        stream
+    }
+
+    fn send_routed_request(stream: &UnixStream, id: u64, op: &str, payload: Value) {
+        let mut msg = Message::new(Kind::Request, id, op, payload);
+        msg.to = Some(DISPATCHER_ID.to_owned());
+        send_message(
+            stream,
+            msg,
+            MAX_REQUEST_LEN,
+            None,
+            Deadline::after(Duration::from_secs(2)),
+        )
+        .unwrap();
+    }
 
     fn connect(path: &Path, id: &str, wait: Duration) -> Result<BusClient, IpcError> {
         // SAFETY: geteuid has no preconditions.
@@ -2383,17 +2658,17 @@ mod tests {
         poll_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
     }
     impl ControlPeer for FakeControl {
-        fn ready(&mut self) -> Result<u64, String> {
-            self.ready
-                .pop_front()
-                .unwrap_or(Ok(Some(1)))
-                .and_then(|v| v.ok_or("no ready event".into()))
-        }
-        fn poll_ready(&mut self) -> Result<Option<u64>, String> {
-            if let Some(counter) = &self.poll_count {
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        fn list_clients(&mut self) -> Result<CompositorClients, String> {
+            self.calls.push("list_clients".into());
+            if let Some(err) = self.fail_error.as_deref() {
+                if err == "list_clients" {
+                    return Err("target_unavailable".into());
+                }
             }
-            self.ready.pop_front().unwrap_or(Ok(None))
+            Ok(CompositorClients {
+                epoch: 1,
+                clients: Vec::new(),
+            })
         }
         fn mint_client(&mut self, label: &str, kind: &str) -> Result<OwnedFd, String> {
             self.calls.push(format!("mint:{label}:{kind}"));
@@ -2442,6 +2717,10 @@ mod tests {
         spawn_gate: Option<SpawnGate>,
     }
     impl SpawnPeer for FakeSpawn {
+        fn list(&mut self) -> Result<Vec<SpawnProc>, String> {
+            self.calls.push("list".into());
+            Ok(Vec::new())
+        }
         fn stop(&mut self, id: &AppId) -> Result<(), String> {
             self.calls.push(format!("stop:{}", id.as_str()));
             if self.fail_stop {
@@ -2521,7 +2800,7 @@ mod tests {
             poll_count: None,
         });
         let began = Instant::now();
-        let error = start_launcher_state(
+        let error = restart_launcher_state(
             &mut state,
             &mut reg,
             REGISTRY_BUDGET,
@@ -2531,7 +2810,7 @@ mod tests {
         assert_eq!(error.reason, "registry_unavailable");
         assert!(began.elapsed() >= Duration::from_secs(10));
         assert!(began.elapsed() <= Duration::from_secs(14));
-        assert_eq!(state.spawn.calls, ["stop_all"]);
+        assert_eq!(state.spawn.calls, [] as [&str; 0]);
         assert!(state.restart_at.is_none());
         println!("DISPATCHER_REGISTRY_WAIT PASS");
     }
@@ -2551,7 +2830,7 @@ mod tests {
             poll_count: None,
         });
         let began = Instant::now();
-        let id = start_launcher_state(
+        let id = restart_launcher_state(
             &mut state,
             &mut reg,
             REGISTRY_BUDGET,
@@ -2561,10 +2840,7 @@ mod tests {
         assert_eq!(id.as_str(), "com.albox.app.launcher");
         assert!(began.elapsed() >= Duration::from_secs(5));
         assert!(began.elapsed() <= Duration::from_secs(9));
-        assert_eq!(
-            state.spawn.calls,
-            ["stop_all", "spawn:com.albox.app.launcher"]
-        );
+        assert_eq!(state.spawn.calls, ["spawn:com.albox.app.launcher"]);
         println!("DISPATCHER_REGISTRY_LATE_BIND PASS");
     }
     #[test]
@@ -2757,9 +3033,12 @@ mod tests {
         let mut logs = Vec::new();
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done_log = done.clone();
+        let (_notice_tx, notice_rx) = mpsc::channel();
         run_until(
             &state,
             || ctl.take().ok_or("no further control".into()),
+            || Ok((true, 1)),
+            notice_rx,
             &mut reg,
             Duration::from_millis(2),
             Duration::from_secs(1),
@@ -2784,98 +3063,39 @@ mod tests {
     }
 
     #[test]
-    fn epoch_restart_reaps_before_new_launcher() {
+    fn run_until_adopts_without_stop_all_on_startup_and_shutdown() {
         let c = catalog();
-        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let control = FakeControl {
             fail_mint: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::from([Ok(Some(1)), Ok(None), Ok(Some(2)), Err("closed".into())]),
-            poll_count: Some(count.clone()),
-        };
-        let state: SharedState<FakeControl, FakeSpawn> = Arc::new(Mutex::new(
-            DispatcherState::new(c.clone(), FakeSpawn::default()),
-        ));
-        {
-            let mut g = state.lock().unwrap();
-            g.slots
-                .push(AppId::parse(b"com.albox.app.launcher").unwrap());
-        }
-        let ctl = std::cell::RefCell::new(Some(control));
-        let mut registry = registry(Ok("com.albox.app.launcher".into()));
-        run_until(
-            &state,
-            || ctl.borrow_mut().take().ok_or("finished".into()),
-            &mut registry,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            || count.load(std::sync::atomic::Ordering::SeqCst) >= 3,
-            |_| {},
-        );
-        let g = state.lock().unwrap();
-        assert_eq!(
-            g.spawn.calls,
-            [
-                "stop_all",
-                "spawn:com.albox.app.launcher",
-                "stop_all",
-                "spawn:com.albox.app.launcher",
-                "stop_all"
-            ]
-        );
-        assert_eq!(g.spawn.live, 0);
-        assert!(g.slots.is_empty());
-        assert!(g.control.is_none());
-        println!("NEW_EPOCH_RESTARTS_FLOW PASS");
-        println!("EPOCH_CHANGE_REAPS_OLD PASS");
-    }
-
-    #[test]
-    fn reconnect_restarts_even_with_same_epoch() {
-        let c = catalog();
-        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let make = |polls: Arc<std::sync::atomic::AtomicUsize>| FakeControl {
-            fail_mint: false,
-            fail_error: None,
-            calls: vec![],
-            ready: VecDeque::from([Ok(Some(9)), Err("closed".into())]),
-            poll_count: Some(polls),
+            ready: VecDeque::new(),
+            poll_count: None,
         };
         let state: SharedState<FakeControl, FakeSpawn> =
             Arc::new(Mutex::new(DispatcherState::new(c, FakeSpawn::default())));
-        let controls =
-            std::cell::RefCell::new(VecDeque::from([make(polls.clone()), make(polls.clone())]));
+        let ctl = std::cell::RefCell::new(Some(control));
         let mut reg = registry(Ok("com.albox.app.launcher".into()));
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done2 = done.clone();
+        let (_notice_tx, notice_rx) = mpsc::channel();
+        let mut ticks = 0;
         run_until(
             &state,
-            || controls.borrow_mut().pop_front().ok_or("no control".into()),
+            || ctl.borrow_mut().take().ok_or("finished".into()),
+            || Ok((true, 1)),
+            notice_rx,
             &mut reg,
             Duration::from_secs(1),
             Duration::from_secs(1),
-            || done.load(std::sync::atomic::Ordering::SeqCst),
-            |_| {
-                if controls.borrow().is_empty()
-                    && polls.load(std::sync::atomic::Ordering::SeqCst) >= 2
-                {
-                    done2.store(true, std::sync::atomic::Ordering::SeqCst)
-                }
+            || {
+                ticks += 1;
+                ticks > 2
             },
+            |_| {},
         );
         let g = state.lock().unwrap();
-        assert_eq!(
-            g.spawn.calls,
-            [
-                "stop_all",
-                "spawn:com.albox.app.launcher",
-                "stop_all",
-                "spawn:com.albox.app.launcher",
-                "stop_all"
-            ]
-        );
-        assert_eq!(g.spawn.live, 0);
+        assert!(!g.spawn.calls.iter().any(|c| c == "stop_all"));
+        assert!(g.spawn.calls.iter().any(|c| c == "list"));
+        assert!(g.control.is_none());
     }
 
     #[test]
@@ -3102,16 +3322,22 @@ mod tests {
         let mut reg = registry(Ok("com.albox.app.launcher".into()));
         let mut logs = Vec::new();
 
+        let mut last_log = None;
         for attempt in 1..=3 {
             state.restart_at = Some(Instant::now());
-            assert!(try_scheduled_restart(
-                &mut state,
-                &mut reg,
-                Duration::from_millis(1),
-                Duration::from_secs(1),
-                Duration::from_secs(attempt),
-                |line| logs.push(line.to_owned()),
-            ));
+            state.restart_is_crash_retry = true;
+            assert_eq!(
+                try_scheduled_restart(
+                    &mut state,
+                    &mut reg,
+                    Duration::from_millis(1),
+                    Duration::from_secs(1),
+                    Duration::from_secs(attempt),
+                    |line| logs.push(line.to_owned()),
+                    &mut last_log,
+                ),
+                RestartOutcome::RetryAfter
+            );
             if attempt < 3 {
                 assert!(state.restart_at.is_some());
             }
@@ -3138,14 +3364,18 @@ mod tests {
         );
 
         state.restart_at = Some(Instant::now());
-        assert!(!try_scheduled_restart(
-            &mut state,
-            &mut reg,
-            Duration::from_millis(1),
-            Duration::from_secs(1),
-            Duration::from_secs(4),
-            |_| {},
-        ));
+        assert_eq!(
+            try_scheduled_restart(
+                &mut state,
+                &mut reg,
+                Duration::from_millis(1),
+                Duration::from_secs(1),
+                Duration::from_secs(4),
+                |_| {},
+                &mut last_log,
+            ),
+            RestartOutcome::Idle
+        );
         assert_eq!(reg.calls, 3, "disabled crash loop must not retry");
     }
 
@@ -3299,6 +3529,7 @@ mod tests {
         });
         let mut registry = registry(Ok("com.albox.app.launcher".into()));
         let mut logs = Vec::new();
+        let mut last_log = None;
         state.restart_at = Some(Instant::now());
         try_scheduled_restart(
             &mut state,
@@ -3307,186 +3538,13 @@ mod tests {
             Duration::from_secs(1),
             Duration::from_secs(1),
             |line| logs.push(line.to_owned()),
+            &mut last_log,
         );
         assert_eq!(
             logs[0],
             "DISPATCHER_LAUNCHER_FAILED reason=mint_client_failed detail=failed"
         );
         println!("MINT_FAILURE_DETAIL_LOG PASS");
-    }
-
-    #[test]
-    fn ipc_control_idle_timeout_preserves_connection() {
-        use albox_ipc::Server;
-        use std::os::unix::net::UnixListener;
-        let path =
-            std::env::temp_dir().join(format!("dispatcher-control-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let listener = UnixListener::bind(&path).unwrap();
-        let server = Server::from_listener(listener, Duration::from_secs(1));
-        let path2 = path.clone();
-        let server_thread = std::thread::spawn(move || {
-            let connection = server.accept(Duration::from_secs(1)).unwrap();
-            connection.send_event("ready", json!({"epoch":1})).unwrap();
-            std::thread::sleep(POLL_TIMEOUT + Duration::from_millis(20));
-            let req = connection.receive().unwrap();
-            assert_eq!(req.message.op, "mint_client");
-            let (fd, _peer) = UnixStream::pair().unwrap();
-            connection
-                .reply(req.message.id, &req.message.op, json!({}), Some(fd.as_fd()))
-                .unwrap();
-        });
-        let mut ctl = IpcControl::connect(&path2).unwrap();
-        assert_eq!(ctl.ready().unwrap(), 1);
-        assert_eq!(ctl.poll_ready().unwrap(), None);
-        let fd = ctl
-            .mint_client("com.albox.app.launcher", "com.albox.app.launcher")
-            .unwrap();
-        drop(fd);
-        server_thread.join().unwrap();
-        std::fs::remove_file(path).unwrap();
-    }
-
-    /// A compositor that answers the first `slow_op` only after `delay`.
-    /// Returns every request as `<connection>:<op>`.
-    fn slow_compositor(
-        path: &Path,
-        slow_op: &'static str,
-        delay: Duration,
-        stop: Arc<std::sync::atomic::AtomicBool>,
-    ) -> std::thread::JoinHandle<Vec<String>> {
-        use albox_ipc::Server;
-        use std::os::unix::net::UnixListener;
-        use std::sync::atomic::Ordering;
-        let _ = std::fs::remove_file(path);
-        let listener = UnixListener::bind(path).unwrap();
-        let server = Server::from_listener(listener, Duration::from_secs(1));
-        std::thread::spawn(move || {
-            let mut seen = Vec::new();
-            let mut connections = 0;
-            let mut slow = Some(slow_op);
-            while !stop.load(Ordering::SeqCst) {
-                let Ok(conn) = server.accept(Duration::from_millis(50)) else {
-                    continue;
-                };
-                connections += 1;
-                conn.send_event("ready", json!({"epoch":1})).unwrap();
-                while !stop.load(Ordering::SeqCst) {
-                    let req = match conn.receive() {
-                        Ok(req) => req.message,
-                        Err(IpcError::Timeout) => continue,
-                        Err(_) => break,
-                    };
-                    seen.push(format!("{connections}:{}", req.op));
-                    if slow == Some(req.op.as_str()) {
-                        slow = None;
-                        std::thread::sleep(delay);
-                    }
-                    let (ours, _theirs) = UnixStream::pair().unwrap();
-                    let fd = (req.op == "mint_client").then(|| ours.as_fd());
-                    let _ = conn.reply(req.id, &req.op, json!({}), fd);
-                }
-            }
-            seen
-        })
-    }
-
-    #[test]
-    fn late_activate_reply_keeps_launcher_and_apps() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let path =
-            std::env::temp_dir().join(format!("dispatcher-late-{}.sock", std::process::id()));
-        let compositor_stop = Arc::new(AtomicBool::new(false));
-        let compositor = slow_compositor(
-            &path,
-            "activate_app",
-            Duration::from_secs(3),
-            compositor_stop.clone(),
-        );
-        let catalog = catalog_for_ids(&["com.albox.app.launcher", "com.albox.app.other"]);
-        let state = Arc::new(Mutex::new(DispatcherState::new(
-            catalog.clone(),
-            FakeSpawn::default(),
-        )));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (run_state, run_stop, run_path) = (state.clone(), stop.clone(), path.clone());
-        let runner = std::thread::spawn(move || {
-            run_until(
-                &run_state,
-                || IpcControl::connect(&run_path),
-                &mut registry(Ok("com.albox.app.launcher".into())),
-                Duration::from_secs(1),
-                Duration::from_secs(1),
-                || run_stop.load(Ordering::SeqCst),
-                |_| {},
-            )
-        });
-        let wait = Instant::now() + Duration::from_secs(5);
-        while state.lock().unwrap().launcher.is_none() {
-            assert!(Instant::now() < wait, "launcher did not start");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        let other = AppId::parse(b"com.albox.app.other").unwrap();
-        let mut dispatcher = Dispatcher::new(state.clone(), Arc::new(catalog));
-        dispatcher.launch(&other).unwrap();
-        // The launch gave up after IO_TIMEOUT; let the reply come in late.
-        std::thread::sleep(Duration::from_millis(1500));
-        let next = dispatcher.activate(&other);
-        let (calls, slots) = {
-            let s = state.lock().unwrap();
-            (s.spawn.calls.clone(), s.slots.clone())
-        };
-        stop.store(true, Ordering::SeqCst);
-        runner.join().unwrap();
-        compositor_stop.store(true, Ordering::SeqCst);
-        let seen = compositor.join().unwrap();
-        std::fs::remove_file(path).unwrap();
-
-        assert_eq!(
-            calls,
-            [
-                "stop_all",
-                "spawn:com.albox.app.launcher",
-                "spawn:com.albox.app.other"
-            ]
-        );
-        assert_eq!(slots.len(), 2);
-        next.unwrap();
-        assert_eq!(
-            seen,
-            [
-                "1:mint_client",
-                "1:mint_client",
-                "1:activate_app",
-                "1:activate_app"
-            ]
-        );
-    }
-
-    #[test]
-    fn request_waits_out_the_late_reply_of_an_earlier_one() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let path =
-            std::env::temp_dir().join(format!("dispatcher-late-mint-{}.sock", std::process::id()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let compositor = slow_compositor(
-            &path,
-            "mint_client",
-            IO_TIMEOUT + Duration::from_millis(500),
-            stop.clone(),
-        );
-        let mut ctl = IpcControl::connect(&path).unwrap();
-        ctl.ready().unwrap();
-        assert!(is_timeout(&ctl.mint_client("a", "app").unwrap_err()));
-        ctl.mint_client("a", "app").unwrap();
-        assert_eq!(ctl.poll_ready().unwrap(), None);
-        stop.store(true, Ordering::SeqCst);
-        assert_eq!(
-            compositor.join().unwrap(),
-            ["1:mint_client", "1:mint_client"]
-        );
-        std::fs::remove_file(path).unwrap();
     }
 
     fn timing_out_control(what: &str) -> FakeControl {
@@ -3504,16 +3562,21 @@ mod tests {
         let mut state = DispatcherState::new(catalog(), FakeSpawn::default());
         state.control = Some(timing_out_control("mint_timeout"));
         let mut reg = registry(Ok("com.albox.app.launcher".into()));
+        let mut last_log = None;
         for _ in 0..LAUNCHER_CRASH_LIMIT + 1 {
             state.restart_at = Some(Instant::now());
-            assert!(try_scheduled_restart(
-                &mut state,
-                &mut reg,
-                Duration::from_millis(1),
-                Duration::from_secs(1),
-                Duration::from_secs(1),
-                |_| {},
-            ));
+            assert_eq!(
+                try_scheduled_restart(
+                    &mut state,
+                    &mut reg,
+                    Duration::from_millis(1),
+                    Duration::from_secs(1),
+                    Duration::from_secs(1),
+                    |_| {},
+                    &mut last_log,
+                ),
+                RestartOutcome::RetryAfter
+            );
             assert!(state.restart_at.is_some());
         }
         assert!(state.supervisor.enabled());
@@ -3526,34 +3589,397 @@ mod tests {
             Duration::from_secs(1),
             Duration::from_secs(1),
             |_| {},
+            &mut last_log,
         );
         assert!(state.launcher.is_some());
     }
 
     #[test]
-    fn slow_mint_on_start_connects_again() {
-        let state = Arc::new(Mutex::new(DispatcherState::new(
-            catalog(),
-            FakeSpawn::default(),
-        )));
+    fn peer_tracker_handles_higher_equal_and_lower_instance_id() {
+        let mut t = PeerTracker::default();
+        assert!(t.update(1, true));
+        assert!(t.present);
+        assert!(!t.update(1, true));
+        assert!(!t.update(1, false));
+        assert!(!t.present);
+        // Same instance cannot flip false back to true.
+        assert!(!t.update(1, true));
+        assert!(!t.present);
+        // Stale lower instance ignored.
+        assert!(!t.update(0, true));
+        assert!(!t.present);
+        // Newer instance becomes active and triggers adopt.
+        assert!(t.update(2, true));
+        assert!(t.present);
+        t.reset();
+        assert!(!t.present);
+        assert!(t.update(1, true));
+    }
+
+    #[test]
+    fn adopt_state_hard_gate_and_live_adoption_and_orphans() {
+        struct CustomControl {
+            clients: Result<CompositorClients, String>,
+        }
+        impl ControlPeer for CustomControl {
+            fn list_clients(&mut self) -> Result<CompositorClients, String> {
+                self.clients.clone()
+            }
+            fn mint_client(&mut self, _: &str, _: &str) -> Result<OwnedFd, String> {
+                let (fd, _p) = UnixStream::pair().unwrap();
+                Ok(fd.into())
+            }
+        }
+        struct CustomSpawn {
+            procs: Result<Vec<SpawnProc>, String>,
+            exits: Result<Vec<Exited>, String>,
+            stopped: Vec<String>,
+            stop_all_calls: usize,
+        }
+        impl SpawnPeer for CustomSpawn {
+            fn list(&mut self) -> Result<Vec<SpawnProc>, String> {
+                self.procs.clone()
+            }
+            fn stop(&mut self, id: &AppId) -> Result<(), String> {
+                self.stopped.push(id.as_str().to_owned());
+                Ok(())
+            }
+            fn stop_all(&mut self) -> Result<(), String> {
+                self.stop_all_calls += 1;
+                Ok(())
+            }
+            fn spawn(&mut self, _: &AppId, _: &OwnedFd) -> Result<i32, String> {
+                Ok(1)
+            }
+            fn poll_exited(&mut self) -> Result<Vec<Exited>, String> {
+                self.exits.clone()
+            }
+        }
+
+        let cat = catalog_for_ids(&["com.albox.app.launcher", "com.albox.app.second"]);
+        let launcher_id = AppId::parse(b"com.albox.app.launcher").unwrap();
+        let second_id = AppId::parse(b"com.albox.app.second").unwrap();
+        let my_pid = std::process::id() as i32;
+        let my_start = read_proc_starttime(my_pid).unwrap();
+
+        // 1. Hard gate: spawn.list() error mutates nothing.
+        let mut s = DispatcherState::new(
+            cat.clone(),
+            CustomSpawn {
+                procs: Err("spawn_down".into()),
+                exits: Ok(vec![]),
+                stopped: vec![],
+                stop_all_calls: 0,
+            },
+        );
+        s.control = Some(CustomControl {
+            clients: Ok(CompositorClients {
+                epoch: 1,
+                clients: vec![],
+            }),
+        });
+        s.slots.push(launcher_id.clone());
+        s.slot_pids.insert(launcher_id.clone(), my_pid);
+        assert!(adopt_state(&mut s, &mut |_| {}).is_err());
+        assert_eq!(s.slots, vec![launcher_id.clone()]);
+        assert_eq!(s.spawn.stop_all_calls, 0);
+
+        // 2. Hard gate: compositor.list_clients() error mutates nothing.
+        s.spawn.procs = Ok(vec![SpawnProc {
+            id: launcher_id.clone(),
+            pid: my_pid,
+            start_time: my_start,
+        }]);
+        s.control.as_mut().unwrap().clients = Err("target_unavailable".into());
+        assert!(adopt_state(&mut s, &mut |_| {}).is_err());
+        assert_eq!(s.slots, vec![launcher_id.clone()]);
+        assert!(s.spawn.stopped.is_empty());
+
+        // 3. Live adoption of launcher + app, orphan stop, EventLog preserved.
+        let head_before = s.events.head();
+        let started_before = Instant::now() - Duration::from_secs(5);
+        s.launcher = Some(RunningLauncher {
+            id: launcher_id.clone(),
+            pid: my_pid,
+            started: started_before,
+        });
+        let orphan_id = AppId::parse(b"com.albox.app.orphan").unwrap();
+        s.spawn.procs = Ok(vec![
+            SpawnProc {
+                id: launcher_id.clone(),
+                pid: my_pid,
+                start_time: my_start,
+            },
+            SpawnProc {
+                id: second_id.clone(),
+                pid: my_pid,
+                start_time: my_start + 1, // mismatched start_time: omitted from pids
+            },
+            SpawnProc {
+                id: orphan_id.clone(),
+                pid: 99999,
+                start_time: 123,
+            },
+        ]);
+        s.control.as_mut().unwrap().clients = Ok(CompositorClients {
+            epoch: 2,
+            clients: vec![
+                CompositorClient {
+                    label: "com.albox.app.launcher".into(),
+                    kind: "launcher".into(),
+                },
+                CompositorClient {
+                    label: "com.albox.app.second".into(),
+                    kind: "app".into(),
+                },
+            ],
+        });
+        adopt_state(&mut s, &mut |_| {}).unwrap();
+        assert_eq!(s.spawn.stop_all_calls, 0);
+        assert_eq!(s.spawn.stopped, vec!["com.albox.app.orphan"]);
+        assert_eq!(s.launcher.as_ref().unwrap().started, started_before);
+        assert_eq!(s.events.head().epoch, head_before.epoch);
+        assert!(s.restart_at.is_none());
+        assert!(s.pids.lock().unwrap().get(&my_pid).is_some());
+
+        // 4. Drained exit filtered before diff: dead launcher not resurrected, restart armed.
+        let mut s2 = DispatcherState::new(
+            cat.clone(),
+            CustomSpawn {
+                procs: Ok(vec![SpawnProc {
+                    id: launcher_id.clone(),
+                    pid: 4242,
+                    start_time: 99,
+                }]),
+                exits: Ok(vec![Exited {
+                    id: launcher_id.clone(),
+                    pid: 4242,
+                    status: 1,
+                }]),
+                stopped: vec![],
+                stop_all_calls: 0,
+            },
+        );
+        s2.control = Some(CustomControl {
+            clients: Ok(CompositorClients {
+                epoch: 3,
+                clients: vec![CompositorClient {
+                    label: "com.albox.app.launcher".into(),
+                    kind: "launcher".into(),
+                }],
+            }),
+        });
+        adopt_state(&mut s2, &mut |_| {}).unwrap();
+        assert!(s2.slots.is_empty());
+        assert!(s2.launcher.is_none());
+        assert!(s2.restart_at.is_some());
+
+        // 5. Hard gate: process_exited error mutates nothing.
+        let mut s3 = DispatcherState::new(
+            cat.clone(),
+            CustomSpawn {
+                procs: Ok(vec![]),
+                exits: Err("spawn_disconnected".into()),
+                stopped: vec![],
+                stop_all_calls: 0,
+            },
+        );
+        s3.control = Some(CustomControl {
+            clients: Ok(CompositorClients {
+                epoch: 4,
+                clients: vec![],
+            }),
+        });
+        s3.slots.push(launcher_id.clone());
+        assert!(adopt_state(&mut s3, &mut |_| {}).is_err());
+        assert_eq!(s3.slots, vec![launcher_id.clone()]);
+        assert!(s3.spawn.stopped.is_empty());
+
+        // 6. Live child start_time mismatch omitted from pids while my_pid is recorded.
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let child = ChildGuard(std::process::Command::new("sleep").arg("10").spawn().unwrap());
+        let child_pid = child.0.id() as i32;
+        let child_start = read_proc_starttime(child_pid).unwrap();
+        let mut s4 = DispatcherState::new(
+            cat.clone(),
+            CustomSpawn {
+                procs: Ok(vec![
+                    SpawnProc {
+                        id: launcher_id.clone(),
+                        pid: my_pid,
+                        start_time: my_start,
+                    },
+                    SpawnProc {
+                        id: second_id.clone(),
+                        pid: child_pid,
+                        start_time: child_start + 1,
+                    },
+                ]),
+                exits: Ok(vec![]),
+                stopped: vec![],
+                stop_all_calls: 0,
+            },
+        );
+        s4.control = Some(CustomControl {
+            clients: Ok(CompositorClients {
+                epoch: 5,
+                clients: vec![
+                    CompositorClient {
+                        label: "com.albox.app.launcher".into(),
+                        kind: "launcher".into(),
+                    },
+                    CompositorClient {
+                        label: "com.albox.app.second".into(),
+                        kind: "app".into(),
+                    },
+                ],
+            }),
+        });
+        let pending = Instant::now() + Duration::from_secs(30);
+        s4.restart_at = Some(pending);
+        s4.restart_is_crash_retry = true;
+        adopt_state(&mut s4, &mut |_| {}).unwrap();
+        assert!(s4.pids.lock().unwrap().get(&child_pid).is_none());
+        assert_eq!(
+            s4.pids.lock().unwrap().get(&my_pid).map(|i| &i.app_id),
+            Some(&launcher_id)
+        );
+        // Live launcher clears restart_at and restart_is_crash_retry.
+        assert!(s4.restart_at.is_none());
+        assert!(!s4.restart_is_crash_retry);
+
+        // 7. Absent launcher preserves existing pending restart_at.
+        let mut s5 = DispatcherState::new(
+            cat,
+            CustomSpawn {
+                procs: Ok(vec![]),
+                exits: Ok(vec![]),
+                stopped: vec![],
+                stop_all_calls: 0,
+            },
+        );
+        s5.control = Some(CustomControl {
+            clients: Ok(CompositorClients {
+                epoch: 6,
+                clients: vec![],
+            }),
+        });
+        s5.restart_at = Some(pending);
+        adopt_state(&mut s5, &mut |_| {}).unwrap();
+        assert_eq!(s5.restart_at, Some(pending));
+    }
+
+    #[test]
+    fn ipc_spawn_connection_lost_once_and_missing_socket_idle() {
+        let missing = std::env::temp_dir().join(format!(
+            "albox-spawn-missing-{}.sock",
+            std::process::id()
+        ));
+        let mut sp = IpcSpawn::new(missing, Duration::from_millis(200));
+        assert!(sp.list().is_err());
+        assert_eq!(sp.poll_exited().unwrap(), vec![]);
+
+        let (a, b) = UnixStream::pair().unwrap();
+        sp.connection = Some(Connection::new(a, Duration::from_millis(200)).unwrap());
+        drop(b);
+        assert!(sp.list().is_err());
+        assert!(sp.poll_exited().is_err(), "first poll reports disconnect");
+        assert_eq!(sp.poll_exited().unwrap(), vec![], "second poll is idle");
+    }
+
+    #[test]
+    fn restart_outcome_classifies_permanent_and_needs_adopt() {
+        struct PermControl(String);
+        impl ControlPeer for PermControl {
+            fn list_clients(&mut self) -> Result<CompositorClients, String> {
+                Ok(CompositorClients {
+                    epoch: 1,
+                    clients: vec![],
+                })
+            }
+            fn mint_client(&mut self, _: &str, _: &str) -> Result<OwnedFd, String> {
+                Err(self.0.clone())
+            }
+        }
+        let mut state: DispatcherState<PermControl, FakeSpawn> =
+            DispatcherState::new(catalog(), FakeSpawn::default());
+        state.control = Some(PermControl("target_unavailable".into()));
+        let mut reg = registry(Ok("com.albox.app.launcher".into()));
+        let mut last_log = None;
+        state.restart_at = Some(Instant::now());
+        assert_eq!(
+            try_scheduled_restart(
+                &mut state,
+                &mut reg,
+                Duration::from_millis(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                |_| {},
+                &mut last_log,
+            ),
+            RestartOutcome::NeedsAdopt(ADOPT_RETRY_DELAY)
+        );
+        state.control = Some(PermControl("permission_denied".into()));
+        state.restart_at = Some(Instant::now());
+        assert_eq!(
+            try_scheduled_restart(
+                &mut state,
+                &mut reg,
+                Duration::from_millis(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                |_| {},
+                &mut last_log,
+            ),
+            RestartOutcome::Permanent
+        );
+    }
+
+    #[test]
+    fn slow_mint_on_start_retries_without_reconnecting() {
+        struct OnceTimeoutControl(bool);
+        impl ControlPeer for OnceTimeoutControl {
+            fn list_clients(&mut self) -> Result<CompositorClients, String> {
+                Ok(CompositorClients {
+                    epoch: 1,
+                    clients: vec![],
+                })
+            }
+            fn mint_client(&mut self, _: &str, _: &str) -> Result<OwnedFd, String> {
+                if !self.0 {
+                    self.0 = true;
+                    return Err(IpcError::Timeout.to_string());
+                }
+                let (fd, _p) = UnixStream::pair().unwrap();
+                Ok(fd.into())
+            }
+        }
+        let state: SharedState<OnceTimeoutControl, FakeSpawn> = Arc::new(Mutex::new(
+            DispatcherState::new(catalog(), FakeSpawn::default()),
+        ));
         let connects = std::cell::Cell::new(0);
+        let (_notice_tx, notice_rx) = mpsc::channel();
         run_until(
             &state,
             || {
                 connects.set(connects.get() + 1);
-                Ok(timing_out_control(if connects.get() == 1 {
-                    "mint_timeout"
-                } else {
-                    ""
-                }))
+                Ok(OnceTimeoutControl(false))
             },
+            || Ok((true, 1)),
+            notice_rx,
             &mut registry(Ok("com.albox.app.launcher".into())),
             Duration::from_millis(1),
             Duration::from_secs(1),
             || state.lock().unwrap().launcher.is_some(),
             |_| {},
         );
-        assert_eq!(connects.get(), 2);
+        assert_eq!(connects.get(), 1);
         assert!(state
             .lock()
             .unwrap()
@@ -3674,6 +4100,7 @@ mod tests {
                         });
                         true
                     } else {
+                        table.remove(&pid);
                         false
                     }
                 };
@@ -3700,7 +4127,7 @@ mod tests {
             let mut guard = state_for_start.lock().unwrap();
             started_tx.send(()).unwrap();
             let began = Instant::now();
-            let result = start_launcher_state(
+            let result = restart_launcher_state(
                 &mut guard,
                 &mut registry,
                 REGISTRY_BUDGET,
@@ -3725,7 +4152,7 @@ mod tests {
         let (error, elapsed, spawn_calls) = start_thread.join().unwrap();
         assert_eq!(error, Err("registry_unavailable".into()));
         assert!(elapsed >= Duration::from_secs(10) && elapsed <= Duration::from_secs(14));
-        assert_eq!(spawn_calls, ["stop_all"]);
+        assert_eq!(spawn_calls, [] as [String; 0]);
         assert!(root_rx
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
@@ -3740,7 +4167,7 @@ mod tests {
             late_registry.recv(Duration::from_millis(1500)),
             Err(IpcError::Timeout)
         ));
-        assert_eq!(state.lock().unwrap().spawn.calls, ["stop_all"]);
+        assert_eq!(state.lock().unwrap().spawn.calls, [] as [String; 0]);
         drop(late_registry);
         drop(bus);
         fixture.broker.shutdown();
@@ -3771,7 +4198,7 @@ mod tests {
         });
         let mut registry = IpcRegistry::new(bus.clone());
         let began = Instant::now();
-        let id = start_launcher_state(
+        let id = restart_launcher_state(
             &mut state.lock().unwrap(),
             &mut registry,
             REGISTRY_BUDGET,
@@ -3785,7 +4212,7 @@ mod tests {
         fake.join().unwrap();
         assert_eq!(
             state.lock().unwrap().spawn.calls,
-            ["stop_all", "spawn:com.albox.app.launcher"]
+            ["spawn:com.albox.app.launcher"]
         );
         drop(bus);
         fixture.broker.shutdown();
@@ -3850,26 +4277,28 @@ mod tests {
             ..FakeSpawn::default()
         });
         let (_bus, server) = run_dispatcher_bus(&fixture.socket, catalog, state);
-        let gate = Arc::new(std::sync::Barrier::new(count + 1));
-        let mut workers = Vec::new();
+        let root = connect_raw_root(&fixture.socket);
         for i in 0..count {
-            let socket = fixture.socket.clone();
-            let gate = gate.clone();
-            workers.push(std::thread::spawn(move || {
-                let id = format!("com.albox.system.probe-{i}");
-                let mut client = connect(&socket, &id, Duration::from_secs(2)).unwrap();
-                gate.wait();
-                client.request(
-                    DISPATCHER_ID,
-                    "launch",
-                    json!({"id":"com.albox.app.launcher"}),
-                    Duration::from_secs(10),
-                )
-            }));
+            send_routed_request(
+                &root,
+                100 + i as u64,
+                "launch",
+                json!({"id":"com.albox.app.launcher"}),
+            );
         }
-        gate.wait();
-        let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
-        assert!(results.iter().any(|r|matches!(r,Err(IpcError::Remote{code,message}) if code=="refused"&&message=="busy")),"no request received busy: {results:?}");
+        let mut results = Vec::new();
+        for _ in 0..count {
+            let reply =
+                recv_message(&root, MAX_REPLY_LEN, Deadline::after(Duration::from_secs(10)))
+                    .unwrap();
+            results.push(reply.message);
+        }
+        assert!(
+            results.iter().any(|m| m.kind == Kind::Error
+                && m.payload.get("code").and_then(Value::as_str) == Some("refused")
+                && m.payload.get("message").and_then(Value::as_str) == Some("busy")),
+            "no request received busy: {results:?}"
+        );
         fixture.broker.shutdown();
         assert!(server.join().unwrap().is_err());
         let _ = std::fs::remove_dir_all(fixture.root);
@@ -3961,7 +4390,7 @@ mod tests {
             ready: VecDeque::new(),
             poll_count: None,
         });
-        start_launcher_state(
+        restart_launcher_state(
             &mut state.lock().unwrap(),
             &mut Registry,
             Duration::from_millis(1),
@@ -4028,7 +4457,7 @@ mod tests {
     #[test]
     fn launch_brings_the_app_to_the_front() {
         let (catalog, state) = dispatcher_state(FakeSpawn::default());
-        start_launcher_state(
+        restart_launcher_state(
             &mut state.lock().unwrap(),
             &mut registry(Ok("com.albox.app.launcher".into())),
             Duration::from_secs(1),
@@ -4185,7 +4614,7 @@ mod tests {
             poll_count: None,
         });
         let mut registry = registry(Ok("com.albox.app.launcher".into()));
-        start_launcher_state(
+        restart_launcher_state(
             &mut state.lock().unwrap(),
             &mut registry,
             Duration::from_millis(1),
@@ -4202,7 +4631,15 @@ mod tests {
             epoch: before["cursor"]["epoch"].as_u64().unwrap(),
             seq: before["cursor"]["seq"].as_u64().unwrap(),
         };
-        start_launcher_state(
+        {
+            let mut g = state.lock().unwrap();
+            g.slots.clear();
+            g.slot_pids.clear();
+            g.launcher = None;
+            g.events = EventLog::new(event_epoch(), 128);
+            sync_live_launcher(&g);
+        }
+        restart_launcher_state(
             &mut state.lock().unwrap(),
             &mut registry,
             Duration::from_millis(1),
@@ -4221,7 +4658,7 @@ mod tests {
                 .iter()
                 .filter(|s| s.as_str() == "stop_all")
                 .count(),
-            2
+            0
         );
         assert_eq!(
             guard
@@ -4370,7 +4807,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         {
             let mut s = state.lock().unwrap();
-            start_launcher_state(
+            restart_launcher_state(
                 &mut s,
                 &mut IpcRegistry::new(bus.clone()),
                 Duration::from_secs(2),
@@ -4591,17 +5028,19 @@ mod tests {
             .is_err());
         let mut probe =
             connect(&socket, "com.albox.system.probe", Duration::from_secs(1)).unwrap();
-        assert!(probe
-            .request(DISPATCHER_ID, "list", json!({}), Duration::from_secs(1))
-            .is_ok());
-        assert!(probe
-            .request(
+        assert!(matches!(
+            probe.request(DISPATCHER_ID, "list", json!({}), Duration::from_secs(1)),
+            Err(IpcError::Remote { ref code, .. }) if code == "permission_denied"
+        ));
+        assert!(matches!(
+            probe.request(
                 DISPATCHER_ID,
                 "identify_pid",
                 json!({"pid":pid}),
                 Duration::from_secs(1)
-            )
-            .is_err());
+            ),
+            Err(IpcError::Remote { ref code, .. }) if code == "permission_denied"
+        ));
         let launch = std::thread::spawn(move || {
             root.request(
                 DISPATCHER_ID,
@@ -4639,7 +5078,13 @@ mod tests {
         });
         ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let mut ipc_registry = IpcRegistry::new(bus.clone());
-        let id = start_launcher_state(
+        {
+            let mut g = state.lock().unwrap();
+            g.slots.clear();
+            g.slot_pids.clear();
+            g.launcher = None;
+        }
+        let id = restart_launcher_state(
             &mut state.lock().unwrap(),
             &mut ipc_registry,
             Duration::from_secs(1),
@@ -4718,7 +5163,7 @@ mod tests {
         )
         .unwrap();
         let mut ipc_registry = IpcRegistry::new(bus.clone());
-        let id = start_launcher_state(
+        let id = restart_launcher_state(
             &mut state.lock().unwrap(),
             &mut ipc_registry,
             Duration::from_secs(1),
@@ -4751,6 +5196,7 @@ mod tests {
                 bus,
                 dispatcher,
                 server_stop,
+                None,
                 move |line| server_reader_logs.lock().unwrap().push(line.to_string()),
                 move |line| server_worker_logs.lock().unwrap().push(line.to_string()),
                 move |from, op, outcome| {
@@ -4763,7 +5209,7 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
         let mut ready_client = connect(
             &fixture.socket,
-            "com.albox.system.probe-0",
+            "root",
             Duration::from_secs(2),
         )
         .unwrap();
@@ -4772,7 +5218,7 @@ mod tests {
         assert_eq!(
             ready_decision,
             (
-                "com.albox.system.probe-0".to_string(),
+                "root".to_string(),
                 "list".to_string(),
                 "enqueued"
             )
@@ -4864,6 +5310,7 @@ mod tests {
                 bus,
                 dispatcher,
                 server_stop,
+                None,
                 move |line| server_reader_logs.lock().unwrap().push(line.to_string()),
                 |_| {},
                 move |from, op, outcome| {
@@ -4880,7 +5327,7 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
         let mut ready_client = connect(
             &fixture.socket,
-            "com.albox.system.probe-0",
+            "root",
             Duration::from_secs(2),
         )
         .unwrap();
@@ -4889,7 +5336,7 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .any(|(from, op, outcome)| from == "com.albox.system.probe-0"
+            .any(|(from, op, outcome)| from == "root"
                 && op == "list"
                 && *outcome == "enqueued"));
         let pids = state.lock().unwrap().pids.clone();
@@ -4962,6 +5409,9 @@ mod tests {
             release: Mutex<Option<mpsc::Receiver<()>>>,
         }
         impl SpawnPeer for GateSpawn {
+            fn list(&mut self) -> Result<Vec<SpawnProc>, String> {
+                Ok(Vec::new())
+            }
             fn stop(&mut self, _: &AppId) -> Result<(), String> {
                 Ok(())
             }
@@ -5014,6 +5464,7 @@ mod tests {
                 bus,
                 dispatcher,
                 server_stop,
+                None,
                 move |line| server_reader_logs.lock().unwrap().push(line.to_string()),
                 |_| {},
                 move |from, op, outcome| {
@@ -5022,83 +5473,61 @@ mod tests {
             )
         });
 
-        let mut handles = Vec::new();
-        // Send probe-0 and wait until the worker is blocked inside GateSpawn::spawn.
-        let s0 = fixture.socket.clone();
-        handles.push(std::thread::spawn(move || {
-            let mut client =
-                connect(&s0, "com.albox.system.probe-0", Duration::from_secs(2))
-                    .unwrap();
-            let _ = client.request(
-                DISPATCHER_ID,
-                "launch",
-                json!({"id":"com.albox.app.launcher"}),
-                Duration::from_secs(10),
-            );
-        }));
+        let root = connect_raw_root(&fixture.socket);
+        // Send req 1 and wait until the worker is blocked inside GateSpawn::spawn.
+        send_routed_request(&root, 100, "launch", json!({"id":"com.albox.app.launcher"}));
         assert_eq!(
             ingress_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            (
-                "com.albox.system.probe-0".to_string(),
-                "launch".to_string(),
-                "enqueued"
-            )
+            ("root".to_string(), "launch".to_string(), "enqueued")
         );
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         // Fill all 16 bounded channel slots deterministically.
         for i in 1..=16 {
-            let socket = fixture.socket.clone();
-            handles.push(std::thread::spawn(move || {
-                let id = format!("com.albox.system.probe-{i}");
-                let mut client = connect(&socket, &id, Duration::from_secs(2)).unwrap();
-                let _ = client.request(
-                    DISPATCHER_ID,
-                    "launch",
-                    json!({"id":"com.albox.app.launcher"}),
-                    Duration::from_secs(10),
-                );
-            }));
+            send_routed_request(
+                &root,
+                100 + i as u64,
+                "launch",
+                json!({"id":"com.albox.app.launcher"}),
+            );
         }
         for _ in 0..16 {
             let (_, op, outcome) = ingress_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             assert_eq!((op.as_str(), outcome), ("launch", "enqueued"));
         }
 
-        // The 18th caller must deterministically hit queue_full while the worker is gated.
-        let rejected_id = "com.albox.system.probe-17";
-        let mut overflow =
-            connect(&fixture.socket, rejected_id, Duration::from_secs(2)).unwrap();
-        let res = overflow.request(
-            DISPATCHER_ID,
-            "launch",
-            json!({"id":"com.albox.app.launcher"}),
-            Duration::from_secs(5),
-        );
-        assert!(
-            matches!(res, Err(IpcError::Remote { ref code, ref message }) if code == "refused" && message == "busy"),
-            "expected refused/busy, got {res:?}"
-        );
+        // The 18th request must deterministically hit queue_full while the worker is gated.
+        send_routed_request(&root, 117, "launch", json!({"id":"com.albox.app.launcher"}));
+        let mut saw_busy = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(m) = recv_message(&root, MAX_REPLY_LEN, Deadline::after(Duration::from_millis(200))) {
+                if m.message.id == 117 {
+                    assert_eq!(m.message.kind, Kind::Error);
+                    assert_eq!(m.message.payload.get("code").and_then(Value::as_str), Some("refused"));
+                    assert_eq!(m.message.payload.get("message").and_then(Value::as_str), Some("busy"));
+                    saw_busy = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_busy, "18th request did not get busy");
         assert_eq!(
             ingress_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            (rejected_id.to_string(), "launch".to_string(), "queue_full")
+            ("root".to_string(), "launch".to_string(), "queue_full")
         );
-        let expected_log = format!(
-            "DISPATCHER_REJECT reason=queue_full from={rejected_id} op=launch id=com.albox.app.launcher"
-        );
+        let expected_log =
+            "DISPATCHER_REJECT reason=queue_full from=root op=launch id=com.albox.app.launcher";
         assert!(
             reader_logs
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|l| l == &expected_log),
+                .any(|l| l == expected_log),
             "missing expected reject log: {expected_log}"
         );
 
         let _ = release_tx.send(());
-        for h in handles {
-            let _ = h.join();
-        }
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         fixture.broker.shutdown();
         let _ = server.join();
@@ -5136,7 +5565,7 @@ mod tests {
                 Ok(self.0.to_string())
             }
         }
-        start_launcher_state(
+        restart_launcher_state(
             &mut state.lock().unwrap(),
             &mut StaticRegistry(launcher),
             Duration::from_secs(1),
@@ -5170,18 +5599,18 @@ mod tests {
         dispatcher.stop(&launcher_id).unwrap();
         assert!(live_hint.lock().unwrap().is_none());
 
-        // start_launcher_state reset clears live_launcher on failure.
+        // restart_launcher_state leaves live_launcher untouched on failure.
         *live_hint.lock().unwrap() = Some(launcher_id.clone());
-        let _ = start_launcher_state(
+        let _ = restart_launcher_state(
             &mut state.lock().unwrap(),
             &mut StaticRegistry("com.albox.app.missing"),
             Duration::from_secs(1),
             Duration::from_secs(2),
         );
-        assert!(live_hint.lock().unwrap().is_none());
+        assert!(live_hint.lock().unwrap().is_some());
 
         // process_exited (launcher-exit branch) clears live_launcher.
-        start_launcher_state(
+        restart_launcher_state(
             &mut state.lock().unwrap(),
             &mut StaticRegistry(launcher),
             Duration::from_secs(1),
@@ -5203,6 +5632,9 @@ mod tests {
         // process_exited (spawn-error branch) clears live_launcher.
         struct FailPollSpawn;
         impl SpawnPeer for FailPollSpawn {
+            fn list(&mut self) -> Result<Vec<SpawnProc>, String> {
+                Ok(Vec::new())
+            }
             fn stop(&mut self, _: &AppId) -> Result<(), String> {
                 Ok(())
             }
@@ -5243,7 +5675,11 @@ mod tests {
             Some(launcher)
         );
         let _ = process_exited(&mut err_state.lock().unwrap(), &mut |_| {});
-        assert!(err_hint.lock().unwrap().is_none());
+        assert_eq!(
+            err_hint.lock().unwrap().as_ref().map(AppId::as_str),
+            Some(launcher),
+            "poll_exited error must preserve live_launcher and state"
+        );
 
         // Production run_until clears live_launcher when control disconnects.
         {
@@ -5260,6 +5696,7 @@ mod tests {
         assert!(live_hint.lock().unwrap().is_some());
         let mut stop_calls = 0usize;
         let mut cleared_at_disconnect = false;
+        let (_notice_tx, notice_rx) = mpsc::channel();
         run_until(
             &state,
             || {
@@ -5271,6 +5708,8 @@ mod tests {
                     poll_count: None,
                 })
             },
+            || Ok((true, 1)),
+            notice_rx,
             &mut StaticRegistry(launcher),
             Duration::from_secs(1),
             Duration::from_secs(2),
@@ -5513,7 +5952,7 @@ mod tests {
                 values: VecDeque::new(),
                 calls: 0,
             };
-            start_launcher_state(&mut s, &mut reg, Duration::from_secs(1), Duration::from_secs(1))
+            restart_launcher_state(&mut s, &mut reg, Duration::from_secs(1), Duration::from_secs(1))
                 .expect("start launcher");
         }
 
@@ -5955,7 +6394,7 @@ mod tests {
         let logs_bg = logs.clone();
         let server_stop = stop.clone();
         let server = std::thread::spawn(move || {
-            serve_bus_reconnecting_with_hooks(bus, dispatcher, server_stop, move |line| {
+            serve_bus_reconnecting_with_hooks(bus, dispatcher, server_stop, None, move |line| {
                 logs_bg.lock().unwrap().push(line.to_owned());
             })
         });
@@ -6037,31 +6476,40 @@ mod tests {
             ]),
             calls: 0,
         };
+        let mut last_log = None;
         for _ in 0..4 {
             let mut s = state.lock().unwrap();
             s.restart_at = Some(Instant::now() - Duration::from_millis(1));
-            assert!(try_scheduled_restart(
-                &mut s,
-                &mut reg,
-                Duration::from_millis(50),
-                Duration::from_secs(1),
-                Duration::from_secs(1),
-                |_| {},
-            ));
+            assert_eq!(
+                try_scheduled_restart(
+                    &mut s,
+                    &mut reg,
+                    Duration::from_millis(50),
+                    Duration::from_secs(1),
+                    Duration::from_secs(1),
+                    |_| {},
+                    &mut last_log,
+                ),
+                RestartOutcome::RetryAfter
+            );
             assert!(s.supervisor.enabled());
             assert!(s.restart_at.is_some());
         }
         {
             let mut s = state.lock().unwrap();
             s.restart_at = Some(Instant::now() - Duration::from_millis(1));
-            assert!(try_scheduled_restart(
-                &mut s,
-                &mut reg,
-                Duration::from_millis(50),
-                Duration::from_secs(1),
-                Duration::from_secs(1),
-                |_| {},
-            ));
+            assert_eq!(
+                try_scheduled_restart(
+                    &mut s,
+                    &mut reg,
+                    Duration::from_millis(50),
+                    Duration::from_secs(1),
+                    Duration::from_secs(1),
+                    |_| {},
+                    &mut last_log,
+                ),
+                RestartOutcome::Started
+            );
             assert!(s
                 .spawn
                 .calls
@@ -6080,6 +6528,7 @@ mod tests {
         let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_flag_poll = stop_flag.clone();
         let deadline = Instant::now() + Duration::from_secs(3);
+        let (_notice_tx, notice_rx) = mpsc::channel();
         run_until(
             &state2,
             || {
@@ -6091,6 +6540,8 @@ mod tests {
                     poll_count: None,
                 })
             },
+            || Ok((true, 1)),
+            notice_rx,
             &mut reg2,
             Duration::from_millis(50),
             Duration::from_secs(1),
@@ -6179,6 +6630,8 @@ mod tests {
                         poll_count: None,
                     })
                 },
+                || Ok((true, 1)),
+                mpsc::channel().1,
                 &mut reg,
                 Duration::from_secs(2),
                 Duration::from_secs(1),
@@ -6218,7 +6671,7 @@ mod tests {
         wait_until(
             "launcher start",
             Box::new(|| {
-                stop_all_count() == 1
+                stop_all_count() == 0
                     && control_connect_count.load(std::sync::atomic::Ordering::SeqCst) == 1
                     && state
                         .lock()
@@ -6319,7 +6772,7 @@ mod tests {
                     .iter()
                     .filter(|c| c.as_str() == "stop_all")
                     .count(),
-                1
+                0
             );
             assert_eq!(
                 control_connect_count.load(std::sync::atomic::Ordering::SeqCst),
@@ -6462,7 +6915,7 @@ mod tests {
             .filter(|c| c.as_str() == "activate:com.albox.app.second")
             .count();
         assert_eq!(activate_after, activate_before + 1);
-        assert_eq!(stop_all_count(), 1);
+        assert_eq!(stop_all_count(), 0);
         assert_eq!(
             control_connect_count.load(std::sync::atomic::Ordering::SeqCst),
             1
@@ -6538,6 +6991,7 @@ mod tests {
             bus2,
             dispatcher,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
             move |line| logs_bg.lock().unwrap().push(line.to_owned()),
         )
         .unwrap_err();
@@ -6591,6 +7045,7 @@ mod tests {
                 bus,
                 dispatcher,
                 stop_bg,
+                None,
                 |_| {},
                 |_| {},
                 move |from, op, outcome| {
@@ -6601,30 +7056,15 @@ mod tests {
             res
         });
 
-        let mut probe_client = connect(&fixture.socket, "com.albox.system.probe", BUS_WAIT).unwrap();
-        let mut root_client = connect(&fixture.socket, "root", BUS_WAIT).unwrap();
+        let root = connect_raw_root(&fixture.socket);
         // Send request 1 (launch second) and wait until the worker enters FakeSpawn::spawn.
-        let req1_thread = std::thread::spawn(move || {
-            let _ = probe_client.request(
-                DISPATCHER_ID,
-                "launch",
-                json!({"id": "com.albox.app.second"}),
-                Duration::from_secs(5),
-            );
-        });
+        send_routed_request(&root, 101, "launch", json!({"id": "com.albox.app.second"}));
         entered_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("worker entered request 1 spawn");
 
         // Send request 2 (launch third) and wait until it is enqueued on the worker channel.
-        let req2_thread = std::thread::spawn(move || {
-            let _ = root_client.request(
-                DISPATCHER_ID,
-                "launch",
-                json!({"id": "com.albox.app.third"}),
-                Duration::from_secs(5),
-            );
-        });
+        send_routed_request(&root, 102, "launch", json!({"id": "com.albox.app.third"}));
         loop {
             let (from, op, outcome) = ingress_rx
                 .recv_timeout(Duration::from_secs(5))
@@ -6653,8 +7093,6 @@ mod tests {
 
         release_tx.send(()).expect("release worker");
         let res = server.join().unwrap();
-        let _ = req1_thread.join();
-        let _ = req2_thread.join();
         assert!(res.is_err(), "expected bus closed error, got {res:?}");
         // M7: request 2 was queued from the dead session and must be skipped.
         assert_eq!(
@@ -6662,5 +7100,589 @@ mod tests {
             vec!["spawn:com.albox.app.second"]
         );
         let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    fn policy_broker(
+        tag: &str,
+        extra_ifaces: &[(&str, &str)],
+        extra_acls: &[(&str, &str)],
+        ids_list: &[&str],
+    ) -> (PathBuf, PathBuf, albox_ipc::broker::Broker) {
+        use albox_ipc::broker::{Broker, BrokerConfig};
+        use std::os::unix::fs::PermissionsExt;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "dispatcher-policy-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let ids = root.join("ids");
+        let ifaces = root.join("interfaces");
+        let acls = root.join("acls");
+        for d in [&root, &ids, &ifaces, &acls] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let exe = std::env::current_exe().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        for id in ids_list {
+            let f = ids.join(format!("{id}.toml"));
+            std::fs::write(&f, format!("id='{id}'\nexe='{}'\nuid={uid}\n", exe.display())).unwrap();
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        for (name, content) in extra_ifaces {
+            let f = ifaces.join(name);
+            std::fs::write(&f, content).unwrap();
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        for (name, content) in extra_acls {
+            let f = acls.join(name);
+            std::fs::write(&f, content).unwrap();
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let socket = root.join("bus.sock");
+        let mut cfg = BrokerConfig::new(&socket, &ids);
+        cfg.root_uid = uid;
+        cfg.trusted_owner = uid;
+        cfg.interface_dir = Some(ifaces);
+        cfg.acl_dir = Some(acls);
+        let broker = Broker::start(cfg).unwrap();
+        (root, socket, broker)
+    }
+
+    #[test]
+    fn bus_control_lists_activates_and_retries_mint_fd_limit_once() {
+        let comp_iface = r#"
+schema = 1
+service = "com.albox.system.compositor"
+version = 1
+
+[requests.list_clients]
+payload = {}
+reply = {}
+
+[requests.mint_client]
+payload = { label = { type = "string" }, kind = { type = "string" } }
+reply = {}
+reply_fd = true
+
+[requests.activate_app]
+payload = { label = { type = "string" } }
+reply = {}
+"#;
+        let comp_acl = r#"
+schema = 1
+service = "com.albox.system.compositor"
+
+[requests]
+list_clients = ["com.albox.system.dispatcher"]
+mint_client = ["com.albox.system.dispatcher"]
+activate_app = ["com.albox.system.dispatcher"]
+"#;
+        let (root, socket, mut broker) = policy_broker(
+            "busctl",
+            &[("com.albox.system.compositor.interface.toml", comp_iface)],
+            &[("com.albox.system.compositor.acl.toml", comp_acl)],
+            &[DISPATCHER_ID, COMPOSITOR_ID],
+        );
+        let uid = unsafe { libc::geteuid() };
+        let mint_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mint_calls_bg = mint_calls.clone();
+        let comp_socket = socket.clone();
+        let comp = std::thread::spawn(move || {
+            let mut client = connect(&comp_socket, COMPOSITOR_ID, BUS_WAIT).unwrap();
+            let mut list_n = 0;
+            loop {
+                let req = match client.recv(Duration::from_secs(2)) {
+                    Ok(r) => r,
+                    Err(IpcError::Timeout) => continue,
+                    Err(_) => break,
+                };
+                match req.op.as_str() {
+                    "mint_client" => {
+                        let n = mint_calls_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        if n == 1 || n == 3 || n == 4 {
+                            client.reply_error(&req, "fd_limit", "fd limit").unwrap();
+                        } else {
+                            let (fd, _peer) = UnixStream::pair().unwrap();
+                            client.reply_with_fd(&req, json!({}), Some(fd.as_fd())).unwrap();
+                        }
+                    }
+                    "list_clients" => {
+                        list_n += 1;
+                        if list_n == 1 {
+                            client
+                                .reply(
+                                    &req,
+                                    json!({"epoch": 7, "clients": [{"label": "com.albox.app.launcher", "kind": "launcher"}]}),
+                                )
+                                .unwrap();
+                        } else {
+                            client
+                                .reply(
+                                    &req,
+                                    json!({"epoch": 1, "clients": [{"label": "a", "kind": "app"}, {"label": 123}]}),
+                                )
+                                .unwrap();
+                        }
+                    }
+                    "activate_app" => {
+                        client.reply(&req, json!({})).unwrap();
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let bus = connect_bus(&socket, BUS_WAIT, uid).unwrap();
+        let mut ctl = BusControl::new(bus, Duration::from_secs(2));
+        // 1st mint_client hits fd_limit, retry succeeds -> 2 calls total.
+        let _fd = ctl.mint_client("com.albox.app.launcher", "launcher").unwrap();
+        assert_eq!(mint_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // 3rd + 4th mint_client both hit fd_limit -> returns Err("fd_limit") after 1 retry.
+        assert_eq!(
+            ctl.mint_client("com.albox.app.a", "app").unwrap_err(),
+            "fd_limit"
+        );
+        assert_eq!(mint_calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        // Valid list_clients.
+        let clients = ctl.list_clients().unwrap();
+        assert_eq!(clients.epoch, 7);
+        assert_eq!(clients.clients.len(), 1);
+        // Malformed entry alongside valid entry -> error, never skipped.
+        assert_eq!(ctl.list_clients().unwrap_err(), "compositor_bad_reply");
+        // activate_app succeeds.
+        ctl.activate_app("com.albox.app.launcher").unwrap();
+
+        comp.join().unwrap();
+        broker.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Direct parse_compositor_clients rejection checks.
+        assert_eq!(
+            parse_compositor_clients(&json!({"clients": []})).unwrap_err(),
+            "compositor_bad_reply"
+        );
+        assert_eq!(
+            parse_compositor_clients(&json!({"epoch": 1, "clients": {}})).unwrap_err(),
+            "compositor_bad_reply"
+        );
+        assert_eq!(
+            parse_compositor_clients(&json!({"epoch": 1, "clients": [{"label": "a"}]})).unwrap_err(),
+            "compositor_bad_reply"
+        );
+        assert_eq!(
+            parse_compositor_clients(&json!({"epoch": 1, "clients": [{"label": 1, "kind": "app"}]}))
+                .unwrap_err(),
+            "compositor_bad_reply"
+        );
+    }
+
+    #[test]
+    fn serve_bus_forwards_broker_peer_state_and_ignores_spoofed() {
+        let (root, socket, mut broker) = {
+            use albox_ipc::broker::{Broker, BrokerConfig};
+            use std::os::unix::fs::PermissionsExt;
+            let root = std::env::temp_dir().join(format!(
+                "dispatcher-peerstate-{}",
+                std::process::id()
+            ));
+            let ids = root.join("ids");
+            std::fs::create_dir_all(&ids).unwrap();
+            std::fs::set_permissions(&ids, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let uid = unsafe { libc::geteuid() };
+            for id in [DISPATCHER_ID, COMPOSITOR_ID] {
+                let f = ids.join(format!("{id}.toml"));
+                std::fs::write(&f, format!("id='{id}'\nexe='{}'\nuid={uid}\n", exe.display()))
+                    .unwrap();
+                std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let socket = root.join("bus.sock");
+            let mut cfg = BrokerConfig::new(&socket, &ids);
+            cfg.root_uid = uid;
+            cfg.trusted_owner = uid;
+            let broker = Broker::start(cfg).unwrap();
+            (root, socket, broker)
+        };
+        let uid = unsafe { libc::geteuid() };
+        let bus = connect_bus(&socket, BUS_WAIT, uid).unwrap();
+        let (catalog, state) = dispatcher_state(FakeSpawn::default());
+        let dispatcher = Dispatcher::new(state, catalog);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (notice_tx, notice_rx) = mpsc::channel();
+        let server_stop = stop.clone();
+        let server_bus = bus.clone();
+        let server = std::thread::spawn(move || {
+            serve_bus_reconnecting_with_notices(server_bus, dispatcher, server_stop, Some(notice_tx))
+        });
+
+        assert_eq!(bus.watch_peer(COMPOSITOR_ID, BUS_WAIT).unwrap(), (false, 0));
+
+        // Send spoofed peer_state from root, then round-trip to flush it ahead of real connect.
+        let mut spoof_client = connect(&socket, "root", BUS_WAIT).unwrap();
+        let _ = spoof_client.send_event(
+            DISPATCHER_ID,
+            "peer_state",
+            json!({"id": COMPOSITOR_ID, "present": true, "instance_id": 999}),
+        );
+        let _ = spoof_client.request(
+            albox_ipc::broker::BROKER_ID,
+            "watch_peer",
+            json!({"id": COMPOSITOR_ID}),
+            Duration::from_secs(2),
+        );
+
+        let comp = connect(&socket, COMPOSITOR_ID, BUS_WAIT).unwrap();
+        let first = notice_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let real_instance = match first {
+            BusNotice::PeerState {
+                id,
+                present: true,
+                instance_id,
+            } => {
+                assert_eq!(id, COMPOSITOR_ID);
+                assert_ne!(instance_id, 999, "spoofed peer_state must be ignored");
+                assert!(instance_id >= 1);
+                instance_id
+            }
+            other => panic!("expected real PeerState(true), got {other:?}"),
+        };
+
+        drop(comp);
+        let second = notice_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            second,
+            BusNotice::PeerState {
+                id: COMPOSITOR_ID.to_owned(),
+                present: false,
+                instance_id: real_instance,
+            }
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = server.join().unwrap();
+        broker.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_until_readopts_on_connected_peer_state_and_poll_exited_error() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let cat = catalog_for_ids(&["com.albox.app.launcher"]);
+        let my_pid = std::process::id() as i32;
+        let my_start = read_proc_starttime(my_pid).unwrap();
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let stop_all_calls = Arc::new(AtomicUsize::new(0));
+        let fail_poll_once = Arc::new(AtomicBool::new(false));
+        let fail_list = Arc::new(AtomicBool::new(false));
+
+        struct LiveSpawn {
+            pid: i32,
+            start: u64,
+            list_calls: Arc<AtomicUsize>,
+            stop_all_calls: Arc<AtomicUsize>,
+            fail_poll_once: Arc<AtomicBool>,
+            fail_list: Arc<AtomicBool>,
+        }
+        impl SpawnPeer for LiveSpawn {
+            fn list(&mut self) -> Result<Vec<SpawnProc>, String> {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_list.load(Ordering::SeqCst) {
+                    return Err("spawn_down".into());
+                }
+                Ok(vec![SpawnProc {
+                    id: AppId::parse(b"com.albox.app.launcher").unwrap(),
+                    pid: self.pid,
+                    start_time: self.start,
+                }])
+            }
+            fn stop(&mut self, _: &AppId) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_all(&mut self) -> Result<(), String> {
+                self.stop_all_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn spawn(&mut self, _: &AppId, _: &OwnedFd) -> Result<i32, String> {
+                panic!("must not spawn when launcher is adopted");
+            }
+            fn poll_exited(&mut self) -> Result<Vec<Exited>, String> {
+                if self.fail_poll_once.swap(false, Ordering::SeqCst) {
+                    return Err("spawn_disconnected".into());
+                }
+                Ok(vec![])
+            }
+        }
+
+        struct LiveControl;
+        impl ControlPeer for LiveControl {
+            fn list_clients(&mut self) -> Result<CompositorClients, String> {
+                Ok(CompositorClients {
+                    epoch: 1,
+                    clients: vec![CompositorClient {
+                        label: "com.albox.app.launcher".into(),
+                        kind: "launcher".into(),
+                    }],
+                })
+            }
+            fn mint_client(&mut self, _: &str, _: &str) -> Result<OwnedFd, String> {
+                panic!("must not mint when launcher is adopted");
+            }
+        }
+        let state: SharedState<LiveControl, LiveSpawn> = Arc::new(Mutex::new(DispatcherState::new(
+            cat,
+            LiveSpawn {
+                pid: my_pid,
+                start: my_start,
+                list_calls: list_calls.clone(),
+                stop_all_calls: stop_all_calls.clone(),
+                fail_poll_once: fail_poll_once.clone(),
+                fail_list: fail_list.clone(),
+            },
+        )));
+        let watch_calls = Arc::new(AtomicUsize::new(0));
+        let watch_calls_bg = watch_calls.clone();
+        let (notice_tx, notice_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let logs_bg = logs.clone();
+        let run_state = state.clone();
+        let handle = std::thread::spawn(move || {
+            let mut reg = registry(Ok("com.albox.app.launcher".into()));
+            run_until(
+                &run_state,
+                || Ok(LiveControl),
+                || {
+                    watch_calls_bg.fetch_add(1, Ordering::SeqCst);
+                    Ok((false, 0))
+                },
+                notice_rx,
+                &mut reg,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                || stop_bg.load(Ordering::SeqCst),
+                |l| logs_bg.lock().unwrap().push(l.to_owned()),
+            );
+        });
+
+        let wait_for = |target: usize, counter: &AtomicUsize, label: &str| {
+            let dl = Instant::now() + Duration::from_secs(3);
+            while counter.load(Ordering::SeqCst) < target {
+                assert!(Instant::now() < dl, "timed out waiting for {label}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        wait_for(1, &watch_calls, "startup watch");
+        wait_for(1, &list_calls, "startup adopt");
+
+        notice_tx.send(BusNotice::Connected { generation: 2 }).unwrap();
+        wait_for(2, &watch_calls, "reconnect watch");
+        wait_for(2, &list_calls, "reconnect adopt");
+
+        notice_tx
+            .send(BusNotice::PeerState {
+                id: COMPOSITOR_ID.to_owned(),
+                present: true,
+                instance_id: 2,
+            })
+            .unwrap();
+        wait_for(3, &list_calls, "peer_state adopt");
+
+        // Inject poll_exited error while spawn.list() is down -> must keep state, no crash.
+        fail_list.store(true, Ordering::SeqCst);
+        fail_poll_once.store(true, Ordering::SeqCst);
+        wait_for(4, &list_calls, "poll_exited error adopt");
+        {
+            let g = state.lock().unwrap();
+            assert!(g.restart_at.is_none());
+        }
+        let logged = logs.lock().unwrap().clone();
+        assert!(!logged.iter().any(|l| {
+            l.contains("DISPATCHER_LAUNCHER_EXIT")
+                || l.contains("DISPATCHER_LAUNCHER_RESTART")
+                || l.contains("DISPATCHER_LAUNCHER_CRASH_LOOP")
+        }));
+
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert_eq!(stop_all_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn compositor_denied_launch_and_stop_by_broker_acl_and_ingress() {
+        // 1. Policy-on broker ACL path (no dispatcher serving).
+        let iface = include_str!(
+            "../../albox-dispatcher-api/files/albox-ipc/com.albox.system.dispatcher.interface.toml"
+        );
+        let acl = include_str!("../../files/albox-ipc/com.albox.system.dispatcher.acl.toml");
+        let (root, socket, mut broker) = policy_broker(
+            "comp-acl",
+            &[("com.albox.system.dispatcher.interface.toml", iface)],
+            &[("com.albox.system.dispatcher.acl.toml", acl)],
+            &[DISPATCHER_ID, COMPOSITOR_ID],
+        );
+        let mut comp = connect(&socket, COMPOSITOR_ID, BUS_WAIT).unwrap();
+        for op in ["launch", "stop"] {
+            let res = comp.request(
+                DISPATCHER_ID,
+                op,
+                json!({"id": "com.albox.app.launcher"}),
+                Duration::from_secs(1),
+            );
+            assert!(
+                matches!(res, Err(IpcError::Remote { ref code, .. }) if code == "permission_denied"),
+                "ACL {op} got {res:?}"
+            );
+        }
+        drop(comp);
+        broker.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 2. Policy-off ingress gate path (serve_bus_with_hooks).
+        let (root2, socket2, mut broker2) = {
+            use albox_ipc::broker::{Broker, BrokerConfig};
+            use std::os::unix::fs::PermissionsExt;
+            let root = std::env::temp_dir().join(format!(
+                "dispatcher-comp-ingress-{}",
+                std::process::id()
+            ));
+            let ids = root.join("ids");
+            std::fs::create_dir_all(&ids).unwrap();
+            std::fs::set_permissions(&ids, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let uid = unsafe { libc::geteuid() };
+            for id in [DISPATCHER_ID, COMPOSITOR_ID] {
+                let f = ids.join(format!("{id}.toml"));
+                std::fs::write(&f, format!("id='{id}'\nexe='{}'\nuid={uid}\n", exe.display()))
+                    .unwrap();
+                std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let socket = root.join("bus.sock");
+            let mut cfg = BrokerConfig::new(&socket, &ids);
+            cfg.root_uid = uid;
+            cfg.trusted_owner = uid;
+            let broker = Broker::start(cfg).unwrap();
+            (root, socket, broker)
+        };
+        let (catalog, state) = dispatcher_state(FakeSpawn::default());
+        let (_bus, server) = run_dispatcher_bus(&socket2, catalog, state);
+        let mut comp2 = connect(&socket2, COMPOSITOR_ID, BUS_WAIT).unwrap();
+        for op in ["launch", "stop"] {
+            let res = comp2.request(
+                DISPATCHER_ID,
+                op,
+                json!({"id": "com.albox.app.launcher"}),
+                Duration::from_secs(1),
+            );
+            assert!(
+                matches!(res, Err(IpcError::Remote { ref code, .. }) if code == "permission_denied"),
+                "ingress {op} got {res:?}"
+            );
+        }
+        drop(comp2);
+        broker2.shutdown();
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn compositor_outage_does_not_burn_crash_budget() {
+        // Sub-case A: target_unavailable on mint_client
+        struct FlakyControl(Option<String>);
+        impl ControlPeer for FlakyControl {
+            fn list_clients(&mut self) -> Result<CompositorClients, String> {
+                Ok(CompositorClients {
+                    epoch: 1,
+                    clients: vec![],
+                })
+            }
+            fn mint_client(&mut self, _: &str, _: &str) -> Result<OwnedFd, String> {
+                if let Some(err) = &self.0 {
+                    return Err(err.clone());
+                }
+                let (fd, _p) = UnixStream::pair().unwrap();
+                Ok(fd.into())
+            }
+        }
+        let mut state: DispatcherState<FlakyControl, FakeSpawn> =
+            DispatcherState::new(catalog(), FakeSpawn::default());
+        state.control = Some(FlakyControl(Some("target_unavailable".into())));
+        let mut reg = registry(Ok("com.albox.app.launcher".into()));
+        let mut last_log = None;
+        for _ in 0..=LAUNCHER_CRASH_LIMIT {
+            state.restart_at = Some(Instant::now());
+            state.restart_is_crash_retry = true;
+            assert_eq!(
+                try_scheduled_restart(
+                    &mut state,
+                    &mut reg,
+                    Duration::from_millis(1),
+                    Duration::from_secs(1),
+                    Duration::from_secs(1),
+                    |_| {},
+                    &mut last_log,
+                ),
+                RestartOutcome::NeedsAdopt(ADOPT_RETRY_DELAY)
+            );
+            assert!(state.supervisor.enabled());
+        }
+        state.control.as_mut().unwrap().0 = None;
+        state.restart_at = Some(Instant::now());
+        assert_eq!(
+            try_scheduled_restart(
+                &mut state,
+                &mut reg,
+                Duration::from_millis(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                |_| {},
+                &mut last_log,
+            ),
+            RestartOutcome::Started
+        );
+        assert!(state.launcher.is_some());
+        assert!(state.supervisor.enabled());
+
+        // Sub-case B: already_running on spawn
+        struct AlreadyRunningSpawn;
+        impl SpawnPeer for AlreadyRunningSpawn {
+            fn list(&mut self) -> Result<Vec<SpawnProc>, String> {
+                Ok(vec![])
+            }
+            fn stop(&mut self, _: &AppId) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_all(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn spawn(&mut self, _: &AppId, _: &OwnedFd) -> Result<i32, String> {
+                Err("already_running".into())
+            }
+        }
+        let mut state2: DispatcherState<FlakyControl, AlreadyRunningSpawn> =
+            DispatcherState::new(catalog(), AlreadyRunningSpawn);
+        state2.control = Some(FlakyControl(None));
+        let mut last_log2 = None;
+        for _ in 0..=LAUNCHER_CRASH_LIMIT {
+            state2.restart_at = Some(Instant::now());
+            state2.restart_is_crash_retry = true;
+            assert_eq!(
+                try_scheduled_restart(
+                    &mut state2,
+                    &mut reg,
+                    Duration::from_millis(1),
+                    Duration::from_secs(1),
+                    Duration::from_secs(1),
+                    |_| {},
+                    &mut last_log2,
+                ),
+                RestartOutcome::NeedsAdopt(ADOPT_RETRY_DELAY)
+            );
+            assert!(state2.supervisor.enabled());
+        }
     }
 }

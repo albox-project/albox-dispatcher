@@ -1,7 +1,7 @@
 //! albox-dispatcher runtime entry point.
 use albox_dispatcher::{
     runtime::{
-        self, DispatcherState, IpcControl, IpcRegistry, IpcSpawn, SharedState, REGISTRY_BUDGET,
+        self, BusControl, DispatcherState, IpcRegistry, IpcSpawn, SharedState, REGISTRY_BUDGET,
         SPAWN_ACK_TIMEOUT,
     },
     Catalog,
@@ -44,7 +44,6 @@ fn main() {
             std::process::exit(2);
         }
     }
-    let control_path = env_path("ALBOX_COMPOSITOR_CONTROL", runtime::CONTROL_SOCKET);
     let spawn_path = env_path("ALBOX_SPAWN_SOCKET", runtime::SPAWN_SOCKET);
     let registry_budget = duration_env("ALBOX_REGISTRY_BUDGET_MS", REGISTRY_BUDGET);
     let spawn_timeout = duration_env("ALBOX_SPAWN_ACK_TIMEOUT_MS", SPAWN_ACK_TIMEOUT);
@@ -73,7 +72,7 @@ fn main() {
         }
     };
     let catalog = Arc::new(catalog);
-    let state: SharedState<IpcControl, IpcSpawn> = Arc::new(Mutex::new(DispatcherState::new(
+    let state: SharedState<BusControl, IpcSpawn> = Arc::new(Mutex::new(DispatcherState::new(
         (*catalog).clone(),
         IpcSpawn::new(spawn_path, spawn_timeout),
     )));
@@ -82,14 +81,24 @@ fn main() {
     let bus_stop = Arc::new(AtomicBool::new(false));
     let server_stop = bus_stop.clone();
     let server_bus = bus.clone();
+    let (notice_tx, notice_rx) = std::sync::mpsc::channel::<runtime::BusNotice>();
     let bus_thread = std::thread::spawn(move || {
         let dispatcher = runtime::Dispatcher::new(server_state, server_catalog);
-        let _ = runtime::serve_bus_reconnecting(server_bus, dispatcher, server_stop);
+        let _ = runtime::serve_bus_reconnecting_with_notices(
+            server_bus,
+            dispatcher,
+            server_stop,
+            Some(notice_tx),
+        );
     });
+    let control_bus = bus.clone();
+    let watch_bus = bus.clone();
     let mut registry = IpcRegistry::new(bus);
     runtime::run(
         &state,
-        || IpcControl::connect(&control_path),
+        || Ok(BusControl::new(control_bus.clone(), runtime::IO_TIMEOUT)),
+        || watch_bus.watch_peer(runtime::COMPOSITOR_ID, runtime::IO_TIMEOUT),
+        notice_rx,
         &mut registry,
         registry_budget,
         spawn_timeout,

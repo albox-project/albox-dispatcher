@@ -40,11 +40,7 @@ fn interface_and_acl_validate_against_schema() {
         );
     }
 
-    let expected_common = vec![
-        "root".to_string(),
-        "com.albox.system.*".to_string(),
-        "com.albox.app.*".to_string(),
-    ];
+    let expected_common = vec!["root".to_string(), "com.albox.app.*".to_string()];
     assert_eq!(acl.requests.get("reload"), Some(&vec!["root".to_string()]));
     assert_eq!(
         acl.requests.get("identify_pid"),
@@ -58,6 +54,19 @@ fn interface_and_acl_validate_against_schema() {
             acl.events.get(ev).map(|e| &e.to),
             Some(&expected_common),
             "event {ev}"
+        );
+    }
+    for (op, callers) in &acl.requests {
+        assert!(
+            !callers.iter().any(|c| c == "com.albox.system.*" || c == "com.albox.system.compositor"),
+            "compositor must not be allowed on request {op}: {callers:?}"
+        );
+    }
+    for (ev, spec) in &acl.events {
+        assert!(
+            !spec.to.iter().any(|c| c == "com.albox.system.*" || c == "com.albox.system.compositor"),
+            "compositor must not receive event {ev}: {:?}",
+            spec.to
         );
     }
 }

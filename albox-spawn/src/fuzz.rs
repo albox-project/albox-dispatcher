@@ -322,6 +322,12 @@ fn request_case(wire: &[u8], nfds: usize) -> bool {
                         assert!(r.message.payload.as_object().is_some_and(|o| o.is_empty()));
                         true
                     }
+                    Ok(Request::List) => {
+                        assert!(!has_fd, "list accepted with an fd");
+                        assert_eq!(r.message.op, "list");
+                        assert!(r.message.payload.as_object().is_some_and(|o| o.is_empty()));
+                        true
+                    }
                     Err(_) => false,
                 }
             }
