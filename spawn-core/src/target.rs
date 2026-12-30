@@ -201,14 +201,8 @@ mod tests {
         let encoded = map.encode().unwrap();
         assert_eq!(UidMap::parse(&encoded).unwrap(), map);
 
-        assert_eq!(
-            UidMap::parse(b"a\t9999\n"),
-            Err(UidMapError::OutOfRange)
-        );
-        assert_eq!(
-            UidMap::parse(b"a\t60000\n"),
-            Err(UidMapError::OutOfRange)
-        );
+        assert_eq!(UidMap::parse(b"a\t9999\n"), Err(UidMapError::OutOfRange));
+        assert_eq!(UidMap::parse(b"a\t60000\n"), Err(UidMapError::OutOfRange));
         assert_eq!(
             UidMap::parse(b"a\t10000\na\t10001\n"),
             Err(UidMapError::DuplicateId)

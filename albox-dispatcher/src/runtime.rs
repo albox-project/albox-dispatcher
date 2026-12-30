@@ -11,9 +11,9 @@ use albox_ipc::broker::DISPATCHER_ID;
 #[cfg(test)]
 use albox_ipc::BusClient;
 use albox_ipc::{
-    recv_message, send_message, ConnectState, Connection, Cursor, Deadline,
-    Error as IpcError, EventLog, Kind, Message, Received, ReconnectPolicy, ReconnectingBus,
-    MAX_REPLY_LEN, MAX_REQUEST_LEN,
+    recv_message, send_message, ConnectState, Connection, Cursor, Deadline, Error as IpcError,
+    EventLog, Kind, Message, Received, ReconnectPolicy, ReconnectingBus, MAX_REPLY_LEN,
+    MAX_REQUEST_LEN,
 };
 use serde_json::{json, Value};
 use spawn_core::AppId;
@@ -194,9 +194,12 @@ impl ControlPeer for BusControl {
     }
     fn create_client(&mut self, label: &str, kind: &str) -> Result<OwnedFd, String> {
         let payload = json!({"label": label, "kind": kind});
-        let first = self
-            .bus
-            .request_with_fd(COMPOSITOR_ID, "create_client", payload.clone(), self.timeout);
+        let first = self.bus.request_with_fd(
+            COMPOSITOR_ID,
+            "create_client",
+            payload.clone(),
+            self.timeout,
+        );
         let received = match first {
             Err(IpcError::Remote { ref code, .. }) if code == "fd_limit" => self
                 .bus
@@ -208,7 +211,12 @@ impl ControlPeer for BusControl {
     }
     fn activate_app(&mut self, id: &str) -> Result<(), String> {
         self.bus
-            .request_json(COMPOSITOR_ID, "activate_app", json!({"label": id}), self.timeout)
+            .request_json(
+                COMPOSITOR_ID,
+                "activate_app",
+                json!({"label": id}),
+                self.timeout,
+            )
             .map(drop)
             .map_err(map_control_error)
     }
@@ -261,9 +269,16 @@ enum BusSendError {
     Transport(IpcError),
 }
 enum ReconnectStep {
-    Connected { state: ConnectState, generation: u64 },
+    Connected {
+        state: ConnectState,
+        generation: u64,
+    },
     Backoff(Duration),
-    Retry { err: IpcError, wait: Duration, uid_mismatch: bool },
+    Retry {
+        err: IpcError,
+        wait: Duration,
+        uid_mismatch: bool,
+    },
     Fatal(String),
 }
 impl Bus {
@@ -289,7 +304,10 @@ impl Bus {
     }
     fn current_gen(&self) -> Option<u64> {
         let inner = self.0.lock().ok()?;
-        inner.client.is_connected().then(|| inner.client.generation())
+        inner
+            .client
+            .is_connected()
+            .then(|| inner.client.generation())
     }
     fn ensure_connected_step(&self) -> ReconnectStep {
         let mut inner = match self.0.lock() {
@@ -420,7 +438,10 @@ impl Bus {
             message: "watch_peer".into(),
         };
         let obj = reply.payload.as_object().ok_or_else(bad)?;
-        let present = obj.get("present").and_then(Value::as_bool).ok_or_else(bad)?;
+        let present = obj
+            .get("present")
+            .and_then(Value::as_bool)
+            .ok_or_else(bad)?;
         let instance_id = obj
             .get("instance_id")
             .and_then(Value::as_u64)
@@ -947,11 +968,7 @@ impl<C, S> DispatcherState<C, S> {
                     icon: a.icon.clone(),
                 })
                 .collect(),
-            running: self
-                .slots
-                .iter()
-                .map(|id| id.as_str().to_owned())
-                .collect(),
+            running: self.slots.iter().map(|id| id.as_str().to_owned()).collect(),
             cursor: SnapshotReplyCursor {
                 epoch: head.epoch,
                 seq: head.seq,
@@ -2159,7 +2176,9 @@ where
             match bus.ensure_connected_step() {
                 ReconnectStep::Connected { state, generation } => {
                     if state != ConnectState::AlreadyConnected {
-                        on_log(&format!("DISPATCHER_BUS_RECONNECTED generation={generation}"));
+                        on_log(&format!(
+                            "DISPATCHER_BUS_RECONNECTED generation={generation}"
+                        ));
                         if let Some(tx) = &notices {
                             let _ = tx.send(BusNotice::Connected { generation });
                         }
@@ -2569,8 +2588,12 @@ mod tests {
             Deadline::after(Duration::from_secs(2)),
         )
         .unwrap();
-        let reply = recv_message(&stream, MAX_REPLY_LEN, Deadline::after(Duration::from_secs(2)))
-            .unwrap();
+        let reply = recv_message(
+            &stream,
+            MAX_REPLY_LEN,
+            Deadline::after(Duration::from_secs(2)),
+        )
+        .unwrap();
         assert_eq!(reply.message.kind, Kind::Reply, "{:?}", reply.message);
         stream
     }
@@ -2654,8 +2677,6 @@ mod tests {
         fail_create: bool,
         fail_error: Option<String>,
         calls: Vec<String>,
-        ready: VecDeque<Result<Option<u64>, String>>,
-        poll_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
     }
     impl ControlPeer for FakeControl {
         fn list_clients(&mut self) -> Result<CompositorClients, String> {
@@ -2796,8 +2817,6 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         });
         let began = Instant::now();
         let error = restart_launcher_state(
@@ -2826,8 +2845,6 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         });
         let began = Instant::now();
         let id = restart_launcher_state(
@@ -2861,8 +2878,6 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         };
         let mut reg = registry(Ok("com.albox.app.launcher".into()));
         let mut sp = FakeSpawn::default();
@@ -2907,8 +2922,6 @@ mod tests {
                 fail_create,
                 fail_error: None,
                 calls: vec![],
-                ready: VecDeque::new(),
-                poll_count: None,
             };
             struct PersistentError(&'static str);
             impl RegistryPeer for PersistentError {
@@ -2955,8 +2968,6 @@ mod tests {
                 fail_create: false,
                 fail_error: None,
                 calls: vec![],
-                ready: VecDeque::new(),
-                poll_count: None,
             };
             let mut reg = registry(Ok("com.albox.app.launcher".into()));
             let mut sp = FakeSpawn {
@@ -2983,8 +2994,6 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         };
         struct MissingRegistry;
         impl RegistryPeer for MissingRegistry {
@@ -3017,8 +3026,6 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::from([Ok(Some(7)), Err("closed".into())]),
-            poll_count: None,
         };
         let state: SharedState<FakeControl, FakeSpawn> =
             Arc::new(Mutex::new(DispatcherState::new(c, FakeSpawn::default())));
@@ -3069,8 +3076,6 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         };
         let state: SharedState<FakeControl, FakeSpawn> =
             Arc::new(Mutex::new(DispatcherState::new(c, FakeSpawn::default())));
@@ -3150,8 +3155,6 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         });
         let mut control = state.clone();
         let id = AppId::parse(b"com.albox.app.launcher").unwrap();
@@ -3246,8 +3249,6 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         };
         let mut state = DispatcherState::new(catalog(), FakeSpawn::default());
         state.control = Some(ctl);
@@ -3282,8 +3283,6 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         });
         state.launcher = Some(RunningLauncher {
             id: id.clone(),
@@ -3316,8 +3315,6 @@ mod tests {
             fail_create: true,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         });
         let mut reg = registry(Ok("com.albox.app.launcher".into()));
         let mut logs = Vec::new();
@@ -3355,7 +3352,8 @@ mod tests {
             .any(|line| line == "DISPATCHER_LAUNCHER_RESTART id=unknown delay_ms=1000"));
         assert!(logs
             .iter()
-            .any(|line| line == "DISPATCHER_LAUNCHER_CRASH_LOOP id=unknown reason=launcher-crash-loop"));
+            .any(|line| line
+                == "DISPATCHER_LAUNCHER_CRASH_LOOP id=unknown reason=launcher-crash-loop"));
         assert_eq!(
             logs.iter()
                 .filter(|line| line.starts_with("DISPATCHER_LAUNCHER_FAILED "))
@@ -3388,8 +3386,6 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         });
         let id = AppId::parse(b"com.albox.app.launcher").unwrap();
         state.launch(&id).unwrap();
@@ -3524,8 +3520,6 @@ mod tests {
             fail_create: true,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         });
         let mut registry = registry(Ok("com.albox.app.launcher".into()));
         let mut logs = Vec::new();
@@ -3552,8 +3546,6 @@ mod tests {
             fail_create: false,
             fail_error: Some(what.into()),
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         }
     }
 
@@ -3803,7 +3795,12 @@ mod tests {
                 let _ = self.0.wait();
             }
         }
-        let child = ChildGuard(std::process::Command::new("sleep").arg("10").spawn().unwrap());
+        let child = ChildGuard(
+            std::process::Command::new("sleep")
+                .arg("10")
+                .spawn()
+                .unwrap(),
+        );
         let child_pid = child.0.id() as i32;
         let child_start = read_proc_starttime(child_pid).unwrap();
         let mut s4 = DispatcherState::new(
@@ -3877,10 +3874,8 @@ mod tests {
 
     #[test]
     fn ipc_spawn_connection_lost_once_and_missing_socket_idle() {
-        let missing = std::env::temp_dir().join(format!(
-            "albox-spawn-missing-{}.sock",
-            std::process::id()
-        ));
+        let missing =
+            std::env::temp_dir().join(format!("albox-spawn-missing-{}.sock", std::process::id()));
         let mut sp = IpcSpawn::new(missing, Duration::from_millis(200));
         assert!(sp.list().is_err());
         assert_eq!(sp.poll_exited().unwrap(), vec![]);
@@ -4046,8 +4041,6 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         });
         (catalog, state)
     }
@@ -4143,8 +4136,7 @@ mod tests {
         app_go_tx.send(()).unwrap();
         let root_socket = fixture.socket.clone();
         std::thread::spawn(move || {
-            let mut root =
-                connect(&root_socket, "root", Duration::from_secs(1)).unwrap();
+            let mut root = connect(&root_socket, "root", Duration::from_secs(1)).unwrap();
             let result = root.request(DISPATCHER_ID, "list", json!({}), Duration::from_secs(15));
             root_tx.send(result).unwrap();
         });
@@ -4186,8 +4178,7 @@ mod tests {
         let fake = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(5));
             let mut client =
-                connect(&socket, "com.albox.system.registry", Duration::from_secs(1))
-                    .unwrap();
+                connect(&socket, "com.albox.system.registry", Duration::from_secs(1)).unwrap();
             let req = client.recv(Duration::from_secs(5)).unwrap();
             assert_eq!(req.op, "get");
             assert_eq!(req.from.as_deref(), Some(DISPATCHER_ID));
@@ -4288,9 +4279,12 @@ mod tests {
         }
         let mut results = Vec::new();
         for _ in 0..count {
-            let reply =
-                recv_message(&root, MAX_REPLY_LEN, Deadline::after(Duration::from_secs(10)))
-                    .unwrap();
+            let reply = recv_message(
+                &root,
+                MAX_REPLY_LEN,
+                Deadline::after(Duration::from_secs(10)),
+            )
+            .unwrap();
             results.push(reply.message);
         }
         assert!(
@@ -4317,8 +4311,6 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         });
         let id = AppId::parse(b"com.albox.app.launcher").unwrap();
         let pid = std::process::id() as i32;
@@ -4387,8 +4379,6 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         });
         restart_launcher_state(
             &mut state.lock().unwrap(),
@@ -4560,8 +4550,6 @@ mod tests {
                 fail_create: false,
                 fail_error: None,
                 calls: vec![],
-                ready: VecDeque::new(),
-                poll_count: None,
             });
             s.launcher = Some(RunningLauncher {
                 id: launch.clone(),
@@ -4610,8 +4598,6 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         });
         let mut registry = registry(Ok("com.albox.app.launcher".into()));
         restart_launcher_state(
@@ -4760,14 +4746,10 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         });
-        let bus = connect_bus(
-            &fixture.socket,
-            Duration::from_secs(1),
-            unsafe { libc::geteuid() },
-        )
+        let bus = connect_bus(&fixture.socket, Duration::from_secs(1), unsafe {
+            libc::geteuid()
+        })
         .unwrap();
         let closed = Arc::new(AtomicBool::new(false));
         let server = {
@@ -4784,12 +4766,8 @@ mod tests {
             let stop = registry_stop.clone();
             let value = registry_value.clone();
             std::thread::spawn(move || {
-                let mut peer = connect(
-                    &socket,
-                    "com.albox.system.registry",
-                    Duration::from_secs(1),
-                )
-                .unwrap();
+                let mut peer =
+                    connect(&socket, "com.albox.system.registry", Duration::from_secs(1)).unwrap();
                 while !stop.load(Ordering::SeqCst) {
                     match peer.recv(Duration::from_millis(80)) {
                         Ok(req) if req.op == "get" => {
@@ -4815,8 +4793,7 @@ mod tests {
             )
             .unwrap();
         }
-        let mut app =
-            connect(&fixture.socket, launcher, Duration::from_secs(2)).unwrap();
+        let mut app = connect(&fixture.socket, launcher, Duration::from_secs(2)).unwrap();
         assert!(connect(&fixture.socket, other, Duration::from_secs(2)).is_err());
         let timeout = Duration::from_secs(2);
         assert!(
@@ -4916,8 +4893,7 @@ mod tests {
                 .insert(AppId::parse(other.as_bytes()).unwrap(), 999);
             process_exited(&mut s, &mut |_| {}).unwrap();
         }
-        let mut reconnected =
-            connect(&fixture.socket, launcher, Duration::from_secs(2)).unwrap();
+        let mut reconnected = connect(&fixture.socket, launcher, Duration::from_secs(2)).unwrap();
         reconnected
             .request(
                 DISPATCHER_ID,
@@ -4997,8 +4973,6 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         });
         let pid = std::process::id() as i32;
         state.lock().unwrap().pids.lock().unwrap().insert(
@@ -5026,8 +5000,7 @@ mod tests {
                 Duration::from_secs(1)
             )
             .is_err());
-        let mut probe =
-            connect(&socket, "com.albox.system.probe", Duration::from_secs(1)).unwrap();
+        let mut probe = connect(&socket, "com.albox.system.probe", Duration::from_secs(1)).unwrap();
         assert!(matches!(
             probe.request(DISPATCHER_ID, "list", json!({}), Duration::from_secs(1)),
             Err(IpcError::Remote { ref code, .. }) if code == "permission_denied"
@@ -5051,8 +5024,7 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(100));
         let verify_started = Instant::now();
-        let mut app =
-            connect(&socket, "com.albox.app.launcher", Duration::from_secs(1)).unwrap();
+        let mut app = connect(&socket, "com.albox.app.launcher", Duration::from_secs(1)).unwrap();
         assert!(verify_started.elapsed() < Duration::from_secs(1));
         assert!(
             matches!(app.request(DISPATCHER_ID,"launch",json!({"id":"com.albox.app.launcher"}),Duration::from_secs(1)),Err(IpcError::Remote{ref code,..}) if code=="permission_denied")
@@ -5129,8 +5101,6 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         });
         let reg_socket = fixture.socket.clone();
         let (reg_ready_tx, reg_ready_rx) = mpsc::channel();
@@ -5156,11 +5126,9 @@ mod tests {
         });
         reg_ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        let bus = connect_bus(
-            &fixture.socket,
-            Duration::from_secs(2),
-            unsafe { libc::geteuid() },
-        )
+        let bus = connect_bus(&fixture.socket, Duration::from_secs(2), unsafe {
+            libc::geteuid()
+        })
         .unwrap();
         let mut ipc_registry = IpcRegistry::new(bus.clone());
         let id = restart_launcher_state(
@@ -5207,21 +5175,12 @@ mod tests {
 
         let (locked_tx, locked_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let mut ready_client = connect(
-            &fixture.socket,
-            "root",
-            Duration::from_secs(2),
-        )
-        .unwrap();
+        let mut ready_client = connect(&fixture.socket, "root", Duration::from_secs(2)).unwrap();
         let _ = ready_client.request(DISPATCHER_ID, "list", json!({}), Duration::from_secs(2));
         let ready_decision = ingress_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(
             ready_decision,
-            (
-                "root".to_string(),
-                "list".to_string(),
-                "enqueued"
-            )
+            ("root".to_string(), "list".to_string(), "enqueued")
         );
         let holder_state = state.clone();
         let holder = std::thread::spawn(move || {
@@ -5233,8 +5192,7 @@ mod tests {
 
         let client_socket = fixture.socket.clone();
         let client = std::thread::spawn(move || {
-            let mut app =
-                connect(&client_socket, launcher, Duration::from_secs(2)).unwrap();
+            let mut app = connect(&client_socket, launcher, Duration::from_secs(2)).unwrap();
             app.request(
                 DISPATCHER_ID,
                 "launch",
@@ -5292,11 +5250,9 @@ mod tests {
         let spawn = FakeSpawn::default();
         let state: SharedState<FakeControl, FakeSpawn> =
             Arc::new(Mutex::new(DispatcherState::new((*catalog).clone(), spawn)));
-        let bus = connect_bus(
-            &fixture.socket,
-            Duration::from_secs(2),
-            unsafe { libc::geteuid() },
-        )
+        let bus = connect_bus(&fixture.socket, Duration::from_secs(2), unsafe {
+            libc::geteuid()
+        })
         .unwrap();
         let reader_logs = Arc::new(Mutex::new(Vec::<String>::new()));
         let ingress = Arc::new(Mutex::new(Vec::<(String, String, &'static str)>::new()));
@@ -5325,20 +5281,13 @@ mod tests {
 
         let (locked_tx, locked_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let mut ready_client = connect(
-            &fixture.socket,
-            "root",
-            Duration::from_secs(2),
-        )
-        .unwrap();
+        let mut ready_client = connect(&fixture.socket, "root", Duration::from_secs(2)).unwrap();
         let _ = ready_client.request(DISPATCHER_ID, "list", json!({}), Duration::from_secs(2));
         assert!(ingress
             .lock()
             .unwrap()
             .iter()
-            .any(|(from, op, outcome)| from == "root"
-                && op == "list"
-                && *outcome == "enqueued"));
+            .any(|(from, op, outcome)| from == "root" && op == "list" && *outcome == "enqueued"));
         let pids = state.lock().unwrap().pids.clone();
         let holder_state = state.clone();
         let holder = std::thread::spawn(move || {
@@ -5444,14 +5393,10 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         });
-        let bus = connect_bus(
-            &fixture.socket,
-            Duration::from_secs(2),
-            unsafe { libc::geteuid() },
-        )
+        let bus = connect_bus(&fixture.socket, Duration::from_secs(2), unsafe {
+            libc::geteuid()
+        })
         .unwrap();
         let reader_logs = Arc::new(Mutex::new(Vec::<String>::new()));
         let (ingress_tx, ingress_rx) = mpsc::channel::<(String, String, &'static str)>();
@@ -5501,11 +5446,21 @@ mod tests {
         let mut saw_busy = false;
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if let Ok(m) = recv_message(&root, MAX_REPLY_LEN, Deadline::after(Duration::from_millis(200))) {
+            if let Ok(m) = recv_message(
+                &root,
+                MAX_REPLY_LEN,
+                Deadline::after(Duration::from_millis(200)),
+            ) {
                 if m.message.id == 117 {
                     assert_eq!(m.message.kind, Kind::Error);
-                    assert_eq!(m.message.payload.get("code").and_then(Value::as_str), Some("refused"));
-                    assert_eq!(m.message.payload.get("message").and_then(Value::as_str), Some("busy"));
+                    assert_eq!(
+                        m.message.payload.get("code").and_then(Value::as_str),
+                        Some("refused")
+                    );
+                    assert_eq!(
+                        m.message.payload.get("message").and_then(Value::as_str),
+                        Some("busy")
+                    );
                     saw_busy = true;
                     break;
                 }
@@ -5556,8 +5511,6 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         });
         struct StaticRegistry(&'static str);
         impl RegistryPeer for StaticRegistry {
@@ -5658,8 +5611,6 @@ mod tests {
                 fail_create: false,
                 fail_error: None,
                 calls: vec![],
-                ready: VecDeque::new(),
-                poll_count: None,
             });
             es.slots.push(launcher_id.clone());
             es.slot_pids.insert(launcher_id.clone(), 1234);
@@ -5704,8 +5655,6 @@ mod tests {
                     fail_create: false,
                     fail_error: None,
                     calls: vec![],
-                    ready: VecDeque::from([Err("disconnected".into())]),
-                    poll_count: None,
                 })
             },
             || Ok((true, 1)),
@@ -5938,8 +5887,6 @@ mod tests {
                 fail_create: false,
                 fail_error: None,
                 calls: vec![],
-                ready: VecDeque::new(),
-                poll_count: None,
             });
             s.pids.lock().unwrap().insert(
                 self_pid,
@@ -5952,23 +5899,31 @@ mod tests {
                 values: VecDeque::new(),
                 calls: 0,
             };
-            restart_launcher_state(&mut s, &mut reg, Duration::from_secs(1), Duration::from_secs(1))
-                .expect("start launcher");
+            restart_launcher_state(
+                &mut s,
+                &mut reg,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .expect("start launcher");
         }
 
         let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let disp_bus = connect_bus(
-            &fixture.socket,
-            Duration::from_secs(2),
-            unsafe { libc::geteuid() },
-        )
+        let disp_bus = connect_bus(&fixture.socket, Duration::from_secs(2), unsafe {
+            libc::geteuid()
+        })
         .expect("disp bus");
         let disp_stop = stop_flag.clone();
         let disp = Dispatcher {
             state: state.clone(),
             pids: state.lock().unwrap().pids.clone(),
             catalog: Arc::new(RwLock::new((*cat_arc).clone())),
-            scan: || Ok(catalog_for_ids(&["com.albox.app.launcher", "com.albox.app.second"])),
+            scan: || {
+                Ok(catalog_for_ids(&[
+                    "com.albox.app.launcher",
+                    "com.albox.app.second",
+                ]))
+            },
         };
         let server = std::thread::spawn(move || serve_bus(disp_bus, disp, disp_stop));
 
@@ -5979,12 +5934,9 @@ mod tests {
             let stop = reg_stop.clone();
             let value = reg_launcher.clone();
             std::thread::spawn(move || {
-                let mut peer = connect(
-                    &socket,
-                    "com.albox.system.registry",
-                    Duration::from_secs(2),
-                )
-                .expect("registry connect");
+                let mut peer =
+                    connect(&socket, "com.albox.system.registry", Duration::from_secs(2))
+                        .expect("registry connect");
                 while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                     match peer.recv(Duration::from_millis(80)) {
                         Ok(req) if req.kind == Kind::Request && req.op == "get" => {
@@ -6013,8 +5965,7 @@ mod tests {
             assert_eq!(sorted_keys(&ident), vec!["app_id", "start_time"]);
         }
 
-        let mut root = connect(&fixture.socket, "root", Duration::from_secs(2))
-            .expect("root bus");
+        let mut root = connect(&fixture.socket, "root", Duration::from_secs(2)).expect("root bus");
 
         let list_msg = send_req(&mut root, DISPATCHER_ID, "list", json!({})).expect("list");
         assert_eq!(list_msg.kind, Kind::Reply, "{list_msg:?}");
@@ -6025,16 +5976,30 @@ mod tests {
 
         let snap_msg = send_req(&mut root, DISPATCHER_ID, "snapshot", json!({})).expect("snapshot");
         assert_eq!(snap_msg.kind, Kind::Reply, "{snap_msg:?}");
-        assert_eq!(sorted_keys(&snap_msg.payload), vec!["apps", "cursor", "running"]);
-        assert_eq!(sorted_keys(&snap_msg.payload["cursor"]), vec!["epoch", "seq"]);
+        assert_eq!(
+            sorted_keys(&snap_msg.payload),
+            vec!["apps", "cursor", "running"]
+        );
+        assert_eq!(
+            sorted_keys(&snap_msg.payload["cursor"]),
+            vec!["epoch", "seq"]
+        );
         let cursor = snap_msg.payload["cursor"].clone();
 
         let sub_msg = launcher
-            .request(DISPATCHER_ID, "subscribe", cursor.clone(), Duration::from_secs(2))
+            .request(
+                DISPATCHER_ID,
+                "subscribe",
+                cursor.clone(),
+                Duration::from_secs(2),
+            )
             .expect("subscribe");
         assert_eq!(sub_msg.kind, Kind::Reply, "{sub_msg:?}");
         assert_eq!(sorted_keys(&sub_msg.payload), vec!["cursor"]);
-        assert_eq!(sorted_keys(&sub_msg.payload["cursor"]), vec!["epoch", "seq"]);
+        assert_eq!(
+            sorted_keys(&sub_msg.payload["cursor"]),
+            vec!["epoch", "seq"]
+        );
 
         for (op, payload) in [
             ("list", json!({"extra": true})),
@@ -6044,7 +6009,10 @@ mod tests {
             ("snapshot", json!({"extra": true})),
             ("snapshot", json!([])),
             ("subscribe", json!({"epoch": 1, "seq": 0, "extra": true})),
-            ("launch", json!({"id": "com.albox.app.second", "extra": true})),
+            (
+                "launch",
+                json!({"id": "com.albox.app.second", "extra": true}),
+            ),
             ("launch", json!(["com.albox.app.second"])),
             ("stop", json!({"id": "../bad"})),
             ("activate", json!({"id": ""})),
@@ -6062,7 +6030,12 @@ mod tests {
             "permission_denied",
         );
         assert_err(
-            launcher.request(DISPATCHER_ID, "identify_pid", json!({"pid": 1}), Duration::from_secs(2)),
+            launcher.request(
+                DISPATCHER_ID,
+                "identify_pid",
+                json!({"pid": 1}),
+                Duration::from_secs(2),
+            ),
             "permission_denied",
             "permission_denied",
         );
@@ -6086,7 +6059,10 @@ mod tests {
         for bad_pid in [0i64, -1i64, 2147483648i64] {
             let mut m = Message::new(Kind::Request, 1, "identify_pid", json!({"pid": bad_pid}));
             m.from = Some(albox_ipc::broker::BROKER_ID.into());
-            assert_eq!(crate::ipc::parse_request(&m), Err(crate::ipc::Refusal::BadRequest));
+            assert_eq!(
+                crate::ipc::parse_request(&m),
+                Err(crate::ipc::Refusal::BadRequest)
+            );
         }
 
         let launch_msg = send_req(
@@ -6119,29 +6095,49 @@ mod tests {
         assert_eq!(stop_msg.kind, Kind::Reply, "{stop_msg:?}");
         assert_eq!(sorted_keys(&stop_msg.payload), vec!["id"]);
 
-        let started_ev = launcher.recv(Duration::from_secs(2)).expect("started event");
+        let started_ev = launcher
+            .recv(Duration::from_secs(2))
+            .expect("started event");
         assert_eq!(started_ev.kind, Kind::Event);
         assert_eq!(started_ev.op, "app_state");
-        assert_eq!(sorted_keys(&started_ev.payload), vec!["data", "epoch", "seq"]);
-        assert_eq!(sorted_keys(&started_ev.payload["data"]), vec!["id", "pid", "type"]);
+        assert_eq!(
+            sorted_keys(&started_ev.payload),
+            vec!["data", "epoch", "seq"]
+        );
+        assert_eq!(
+            sorted_keys(&started_ev.payload["data"]),
+            vec!["id", "pid", "type"]
+        );
         assert_eq!(started_ev.payload["data"]["type"], "started");
 
-        let stopped_ev = launcher.recv(Duration::from_secs(2)).expect("stopped event");
+        let stopped_ev = launcher
+            .recv(Duration::from_secs(2))
+            .expect("stopped event");
         assert_eq!(stopped_ev.kind, Kind::Event);
         assert_eq!(stopped_ev.op, "app_state");
-        assert_eq!(sorted_keys(&stopped_ev.payload), vec!["data", "epoch", "seq"]);
-        assert_eq!(sorted_keys(&stopped_ev.payload["data"]), vec!["id", "pid", "type"]);
+        assert_eq!(
+            sorted_keys(&stopped_ev.payload),
+            vec!["data", "epoch", "seq"]
+        );
+        assert_eq!(
+            sorted_keys(&stopped_ev.payload["data"]),
+            vec!["id", "pid", "type"]
+        );
         assert_eq!(stopped_ev.payload["data"]["type"], "stopped");
 
         {
             let mut s = state.lock().unwrap();
-            let ev_data = json!({"type": "exited", "id": "com.albox.app.second", "pid": 42, "status": 0});
+            let ev_data =
+                json!({"type": "exited", "id": "com.albox.app.second", "pid": 42, "status": 0});
             s.events.push(ev_data);
         }
         let exited_ev = launcher.recv(Duration::from_secs(2)).expect("exited event");
         assert_eq!(exited_ev.kind, Kind::Event);
         assert_eq!(exited_ev.op, "app_state");
-        assert_eq!(sorted_keys(&exited_ev.payload), vec!["data", "epoch", "seq"]);
+        assert_eq!(
+            sorted_keys(&exited_ev.payload),
+            vec!["data", "epoch", "seq"]
+        );
         assert_eq!(
             sorted_keys(&exited_ev.payload["data"]),
             vec!["id", "pid", "status", "type"]
@@ -6167,7 +6163,8 @@ mod tests {
         };
         assert_eq!(sorted_keys(&gap_ev.payload), vec!["epoch", "seq"]);
 
-        let gap_reply = launcher.request(DISPATCHER_ID, "subscribe", cursor, Duration::from_secs(2));
+        let gap_reply =
+            launcher.request(DISPATCHER_ID, "subscribe", cursor, Duration::from_secs(2));
         assert_err(gap_reply, "gap", "gap ");
 
         let head_cursor = send_req(&mut root, DISPATCHER_ID, "snapshot", json!({}))
@@ -6175,12 +6172,21 @@ mod tests {
             .payload["cursor"]
             .clone();
         let resub = launcher
-            .request(DISPATCHER_ID, "subscribe", head_cursor, Duration::from_secs(2))
+            .request(
+                DISPATCHER_ID,
+                "subscribe",
+                head_cursor,
+                Duration::from_secs(2),
+            )
             .expect("resub");
         assert_eq!(resub.kind, Kind::Reply, "{resub:?}");
         *reg_launcher.lock().unwrap() = "com.albox.app.other".to_owned();
-        let denied_reply =
-            launcher.request(DISPATCHER_ID, "no_such_op", json!({}), Duration::from_secs(2));
+        let denied_reply = launcher.request(
+            DISPATCHER_ID,
+            "no_such_op",
+            json!({}),
+            Duration::from_secs(2),
+        );
         assert_err(denied_reply, "permission_denied", "permission_denied");
         {
             let mut s = state.lock().unwrap();
@@ -6254,9 +6260,10 @@ mod tests {
         }));
         assert!(!is_fatal_connect_error(&IpcError::Timeout));
         assert!(!is_fatal_connect_error(&IpcError::Closed));
-        assert!(!is_fatal_connect_error(&IpcError::Io(
-            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused")
-        )));
+        assert!(!is_fatal_connect_error(&IpcError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused"
+        ))));
 
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let start = Instant::now();
@@ -6536,8 +6543,6 @@ mod tests {
                     fail_create: false,
                     fail_error: None,
                     calls: vec![],
-                    ready: VecDeque::from([Ok(Some(1))]),
-                    poll_count: None,
                 })
             },
             || Ok((true, 1)),
@@ -6626,8 +6631,6 @@ mod tests {
                         fail_create: false,
                         fail_error: None,
                         calls: vec![],
-                        ready: VecDeque::from([Ok(Some(1))]),
-                        poll_count: None,
                     })
                 },
                 || Ok((true, 1)),
@@ -6798,8 +6801,14 @@ mod tests {
         }
         {
             let pids = server_dispatcher_slot_pids(&state);
-            assert_eq!(pids.get(&self_pid).map(String::as_str), Some("com.albox.app.launcher"));
-            assert_eq!(pids.get(&child_pid).map(String::as_str), Some("com.albox.app.second"));
+            assert_eq!(
+                pids.get(&self_pid).map(String::as_str),
+                Some("com.albox.app.launcher")
+            );
+            assert_eq!(
+                pids.get(&child_pid).map(String::as_str),
+                Some("com.albox.app.second")
+            );
         }
 
         let broker2 = start_broker(&socket, &ids);
@@ -6817,7 +6826,10 @@ mod tests {
         let snap2 = launcher2
             .request(DISPATCHER_ID, "snapshot", json!({}), Duration::from_secs(2))
             .unwrap();
-        assert_eq!(snap2.payload["cursor"]["epoch"].as_u64().unwrap(), epoch_before);
+        assert_eq!(
+            snap2.payload["cursor"]["epoch"].as_u64().unwrap(),
+            epoch_before
+        );
         let apps: Vec<&str> = snap2.payload["apps"]
             .as_array()
             .unwrap()
@@ -6948,7 +6960,10 @@ mod tests {
     #[test]
     fn reconnect_guards_cover_fatal_serve_and_registry_errors() {
         // M12: registry error mapping treats non-Remote transport errors as bus_closed.
-        assert_eq!(map_registry_error(IpcError::Timeout), "registry_unavailable");
+        assert_eq!(
+            map_registry_error(IpcError::Timeout),
+            "registry_unavailable"
+        );
         assert_eq!(map_registry_error(IpcError::Closed), "bus_closed");
         assert_eq!(
             map_registry_error(IpcError::Remote {
@@ -7029,8 +7044,6 @@ mod tests {
             fail_create: false,
             fail_error: None,
             calls: vec![],
-            ready: VecDeque::new(),
-            poll_count: None,
         });
         let bus = connect_bus(&fixture.socket, BUS_WAIT, uid).unwrap();
         let bus_poll = bus.clone();
@@ -7127,7 +7140,11 @@ mod tests {
         let uid = unsafe { libc::geteuid() };
         for id in ids_list {
             let f = ids.join(format!("{id}.toml"));
-            std::fs::write(&f, format!("id='{id}'\nexe='{}'\nuid={uid}\n", exe.display())).unwrap();
+            std::fs::write(
+                &f,
+                format!("id='{id}'\nexe='{}'\nuid={uid}\n", exe.display()),
+            )
+            .unwrap();
             std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
         }
         for (name, content) in extra_ifaces {
@@ -7179,7 +7196,7 @@ list_clients = ["com.albox.system.dispatcher"]
 create_client = ["com.albox.system.dispatcher"]
 activate_app = ["com.albox.system.dispatcher"]
 "#;
-        let (root, socket, mut broker) = policy_broker(
+        let (root, socket, broker) = policy_broker(
             "busctl",
             &[("com.albox.system.compositor.interface.toml", comp_iface)],
             &[("com.albox.system.compositor.acl.toml", comp_acl)],
@@ -7206,7 +7223,9 @@ activate_app = ["com.albox.system.dispatcher"]
                             client.reply_error(&req, "fd_limit", "fd limit").unwrap();
                         } else {
                             let (fd, _peer) = UnixStream::pair().unwrap();
-                            client.reply_with_fd(&req, json!({}), Some(fd.as_fd())).unwrap();
+                            client
+                                .reply_with_fd(&req, json!({}), Some(fd.as_fd()))
+                                .unwrap();
                         }
                     }
                     "list_clients" => {
@@ -7239,7 +7258,9 @@ activate_app = ["com.albox.system.dispatcher"]
         let bus = connect_bus(&socket, BUS_WAIT, uid).unwrap();
         let mut ctl = BusControl::new(bus, Duration::from_secs(2));
         // 1st create_client hits fd_limit, retry succeeds -> 2 calls total.
-        let _fd = ctl.create_client("com.albox.app.launcher", "launcher").unwrap();
+        let _fd = ctl
+            .create_client("com.albox.app.launcher", "launcher")
+            .unwrap();
         assert_eq!(create_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         // 3rd + 4th create_client both hit fd_limit -> returns Err("fd_limit") after 1 retry.
         assert_eq!(
@@ -7270,25 +7291,26 @@ activate_app = ["com.albox.system.dispatcher"]
             "compositor_bad_reply"
         );
         assert_eq!(
-            parse_compositor_clients(&json!({"epoch": 1, "clients": [{"label": "a"}]})).unwrap_err(),
+            parse_compositor_clients(&json!({"epoch": 1, "clients": [{"label": "a"}]}))
+                .unwrap_err(),
             "compositor_bad_reply"
         );
         assert_eq!(
-            parse_compositor_clients(&json!({"epoch": 1, "clients": [{"label": 1, "kind": "app"}]}))
-                .unwrap_err(),
+            parse_compositor_clients(
+                &json!({"epoch": 1, "clients": [{"label": 1, "kind": "app"}]})
+            )
+            .unwrap_err(),
             "compositor_bad_reply"
         );
     }
 
     #[test]
     fn serve_bus_forwards_broker_peer_state_and_ignores_spoofed() {
-        let (root, socket, mut broker) = {
+        let (root, socket, broker) = {
             use albox_ipc::broker::{Broker, BrokerConfig};
             use std::os::unix::fs::PermissionsExt;
-            let root = std::env::temp_dir().join(format!(
-                "dispatcher-peerstate-{}",
-                std::process::id()
-            ));
+            let root =
+                std::env::temp_dir().join(format!("dispatcher-peerstate-{}", std::process::id()));
             let ids = root.join("ids");
             std::fs::create_dir_all(&ids).unwrap();
             std::fs::set_permissions(&ids, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -7296,8 +7318,11 @@ activate_app = ["com.albox.system.dispatcher"]
             let uid = unsafe { libc::geteuid() };
             for id in [DISPATCHER_ID, COMPOSITOR_ID] {
                 let f = ids.join(format!("{id}.toml"));
-                std::fs::write(&f, format!("id='{id}'\nexe='{}'\nuid={uid}\n", exe.display()))
-                    .unwrap();
+                std::fs::write(
+                    &f,
+                    format!("id='{id}'\nexe='{}'\nuid={uid}\n", exe.display()),
+                )
+                .unwrap();
                 std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
             }
             let socket = root.join("bus.sock");
@@ -7316,7 +7341,12 @@ activate_app = ["com.albox.system.dispatcher"]
         let server_stop = stop.clone();
         let server_bus = bus.clone();
         let server = std::thread::spawn(move || {
-            serve_bus_reconnecting_with_notices(server_bus, dispatcher, server_stop, Some(notice_tx))
+            serve_bus_reconnecting_with_notices(
+                server_bus,
+                dispatcher,
+                server_stop,
+                Some(notice_tx),
+            )
         });
 
         assert_eq!(bus.watch_peer(COMPOSITOR_ID, BUS_WAIT).unwrap(), (false, 0));
@@ -7432,17 +7462,18 @@ activate_app = ["com.albox.system.dispatcher"]
                 panic!("must not create a client when launcher is adopted");
             }
         }
-        let state: SharedState<LiveControl, LiveSpawn> = Arc::new(Mutex::new(DispatcherState::new(
-            cat,
-            LiveSpawn {
-                pid: my_pid,
-                start: my_start,
-                list_calls: list_calls.clone(),
-                stop_all_calls: stop_all_calls.clone(),
-                fail_poll_once: fail_poll_once.clone(),
-                fail_list: fail_list.clone(),
-            },
-        )));
+        let state: SharedState<LiveControl, LiveSpawn> =
+            Arc::new(Mutex::new(DispatcherState::new(
+                cat,
+                LiveSpawn {
+                    pid: my_pid,
+                    start: my_start,
+                    list_calls: list_calls.clone(),
+                    stop_all_calls: stop_all_calls.clone(),
+                    fail_poll_once: fail_poll_once.clone(),
+                    fail_list: fail_list.clone(),
+                },
+            )));
         let watch_calls = Arc::new(AtomicUsize::new(0));
         let watch_calls_bg = watch_calls.clone();
         let (notice_tx, notice_rx) = mpsc::channel();
@@ -7480,7 +7511,9 @@ activate_app = ["com.albox.system.dispatcher"]
         wait_for(1, &watch_calls, "startup watch");
         wait_for(1, &list_calls, "startup adopt");
 
-        notice_tx.send(BusNotice::Connected { generation: 2 }).unwrap();
+        notice_tx
+            .send(BusNotice::Connected { generation: 2 })
+            .unwrap();
         wait_for(2, &watch_calls, "reconnect watch");
         wait_for(2, &list_calls, "reconnect adopt");
 
@@ -7520,7 +7553,7 @@ activate_app = ["com.albox.system.dispatcher"]
             "../../albox-dispatcher-api/files/albox-ipc/com.albox.system.dispatcher.interface.toml"
         );
         let acl = include_str!("../../files/albox-ipc/com.albox.system.dispatcher.acl.toml");
-        let (root, socket, mut broker) = policy_broker(
+        let (root, socket, broker) = policy_broker(
             "comp-acl",
             &[("com.albox.system.dispatcher.interface.toml", iface)],
             &[("com.albox.system.dispatcher.acl.toml", acl)],
@@ -7544,13 +7577,11 @@ activate_app = ["com.albox.system.dispatcher"]
         let _ = std::fs::remove_dir_all(&root);
 
         // 2. Policy-off ingress gate path (serve_bus_with_hooks).
-        let (root2, socket2, mut broker2) = {
+        let (root2, socket2, broker2) = {
             use albox_ipc::broker::{Broker, BrokerConfig};
             use std::os::unix::fs::PermissionsExt;
-            let root = std::env::temp_dir().join(format!(
-                "dispatcher-comp-ingress-{}",
-                std::process::id()
-            ));
+            let root = std::env::temp_dir()
+                .join(format!("dispatcher-comp-ingress-{}", std::process::id()));
             let ids = root.join("ids");
             std::fs::create_dir_all(&ids).unwrap();
             std::fs::set_permissions(&ids, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -7558,8 +7589,11 @@ activate_app = ["com.albox.system.dispatcher"]
             let uid = unsafe { libc::geteuid() };
             for id in [DISPATCHER_ID, COMPOSITOR_ID] {
                 let f = ids.join(format!("{id}.toml"));
-                std::fs::write(&f, format!("id='{id}'\nexe='{}'\nuid={uid}\n", exe.display()))
-                    .unwrap();
+                std::fs::write(
+                    &f,
+                    format!("id='{id}'\nexe='{}'\nuid={uid}\n", exe.display()),
+                )
+                .unwrap();
                 std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
             }
             let socket = root.join("bus.sock");
