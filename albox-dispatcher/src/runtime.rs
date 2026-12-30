@@ -109,7 +109,7 @@ impl PeerTracker {
 /// Injectable peer interfaces keep lifecycle ordering testable without root.
 pub trait ControlPeer {
     fn list_clients(&mut self) -> Result<CompositorClients, String>;
-    fn mint_client(&mut self, label: &str, kind: &str) -> Result<OwnedFd, String>;
+    fn create_client(&mut self, label: &str, kind: &str) -> Result<OwnedFd, String>;
     fn activate_app(&mut self, _id: &str) -> Result<(), String> {
         Err("activate_unavailable".into())
     }
@@ -192,15 +192,15 @@ impl ControlPeer for BusControl {
             .map_err(map_control_error)?;
         parse_compositor_clients(&reply.payload)
     }
-    fn mint_client(&mut self, label: &str, kind: &str) -> Result<OwnedFd, String> {
+    fn create_client(&mut self, label: &str, kind: &str) -> Result<OwnedFd, String> {
         let payload = json!({"label": label, "kind": kind});
         let first = self
             .bus
-            .request_with_fd(COMPOSITOR_ID, "mint_client", payload.clone(), self.timeout);
+            .request_with_fd(COMPOSITOR_ID, "create_client", payload.clone(), self.timeout);
         let received = match first {
             Err(IpcError::Remote { ref code, .. }) if code == "fd_limit" => self
                 .bus
-                .request_with_fd(COMPOSITOR_ID, "mint_client", payload, self.timeout)
+                .request_with_fd(COMPOSITOR_ID, "create_client", payload, self.timeout)
                 .map_err(map_control_error)?,
             other => other.map_err(map_control_error)?,
         };
@@ -738,8 +738,8 @@ pub fn start_launcher<C: ControlPeer, R: RegistryPeer + ?Sized, S: SpawnPeer>(
         return Err("unknown_launcher_id".into());
     }
     let fd = control
-        .mint_client(id.as_str(), "launcher")
-        .map_err(|_| "mint_client_failed".to_owned())?;
+        .create_client(id.as_str(), "launcher")
+        .map_err(|_| "create_client_failed".to_owned())?;
     let started = Instant::now();
     spawn.spawn(&id, &fd).map_err(|e| {
         if started.elapsed() >= spawn_timeout {
@@ -1033,7 +1033,7 @@ impl<C: ControlPeer, S: SpawnPeer> AppControl for Dispatcher<C, S> {
             .control
             .as_mut()
             .ok_or("control_disconnected")?
-            .mint_client(id.as_str(), "app")?;
+            .create_client(id.as_str(), "app")?;
         let pid = state.spawn.spawn(id, &fd)?;
         state.slots.push(id.clone());
         state.slot_pids.insert(id.clone(), pid);
@@ -1152,9 +1152,9 @@ impl LauncherFailureInfo {
             detail: None,
         }
     }
-    fn mint_client(detail: String) -> Self {
+    fn create_client(detail: String) -> Self {
         Self {
-            reason: "mint_client_failed".into(),
+            reason: "create_client_failed".into(),
             detail: Some(detail),
         }
     }
@@ -1199,8 +1199,8 @@ fn restart_launcher_state<C: ControlPeer, S: SpawnPeer, R: RegistryPeer>(
         .as_mut()
         .ok_or_else(|| LauncherFailureInfo::new("control_disconnected"))?;
     let fd = control
-        .mint_client(id.as_str(), "launcher")
-        .map_err(LauncherFailureInfo::mint_client)?;
+        .create_client(id.as_str(), "launcher")
+        .map_err(LauncherFailureInfo::create_client)?;
     let started = Instant::now();
     let pid = state.spawn.spawn(&id, &fd).map_err(|e| {
         LauncherFailureInfo::spawn(if started.elapsed() >= spawn_timeout {
@@ -1500,7 +1500,7 @@ where
         Err(failure) => failure,
     };
     let line = err.log_line();
-    let is_needs_adopt = (err.reason == "mint_client_failed"
+    let is_needs_adopt = (err.reason == "create_client_failed"
         && matches!(
             err.detail.as_deref(),
             Some(
@@ -1522,7 +1522,7 @@ where
     on_log(&line);
     *last_log = Some(line);
     if err.control_timeout()
-        || (err.reason == "mint_client_failed" && err.detail.as_deref() == Some("fd_limit"))
+        || (err.reason == "create_client_failed" && err.detail.as_deref() == Some("fd_limit"))
     {
         state.restart_at = Some(Instant::now() + LAUNCHER_BACKOFF[0]);
         return RestartOutcome::RetryAfter;
@@ -2651,7 +2651,7 @@ mod tests {
         c
     }
     struct FakeControl {
-        fail_mint: bool,
+        fail_create: bool,
         fail_error: Option<String>,
         calls: Vec<String>,
         ready: VecDeque<Result<Option<u64>, String>>,
@@ -2670,12 +2670,12 @@ mod tests {
                 clients: Vec::new(),
             })
         }
-        fn mint_client(&mut self, label: &str, kind: &str) -> Result<OwnedFd, String> {
-            self.calls.push(format!("mint:{label}:{kind}"));
-            if self.fail_mint {
+        fn create_client(&mut self, label: &str, kind: &str) -> Result<OwnedFd, String> {
+            self.calls.push(format!("create_client:{label}:{kind}"));
+            if self.fail_create {
                 return Err("failed".into());
             }
-            if self.fail_error.as_deref() == Some("mint_timeout") {
+            if self.fail_error.as_deref() == Some("create_client_timeout") {
                 return Err(IpcError::Timeout.to_string());
             }
             let (fd, _peer) = UnixStream::pair().unwrap();
@@ -2793,7 +2793,7 @@ mod tests {
         };
         let mut state = DispatcherState::new(catalog(), FakeSpawn::default());
         state.control = Some(FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -2823,7 +2823,7 @@ mod tests {
         };
         let mut state = DispatcherState::new(catalog(), FakeSpawn::default());
         state.control = Some(FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -2858,7 +2858,7 @@ mod tests {
     fn launcher_start_order_and_fd_delivery() {
         let c = catalog();
         let mut ctl = FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -2876,14 +2876,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sp.calls, ["stop_all", "spawn:com.albox.app.launcher"]);
-        assert_eq!(ctl.calls, ["mint:com.albox.app.launcher:launcher"]);
+        assert_eq!(ctl.calls, ["create_client:com.albox.app.launcher:launcher"]);
         assert_eq!(sp.live, 1);
         println!("LAUNCHER_START_ORDER PASS");
     }
     #[test]
     fn every_initialization_failure_has_no_spawn_and_error_reason() {
         let c = catalog();
-        for (registry_result, mint, expected) in [
+        for (registry_result, fail_create, expected) in [
             (Err("registry_locked".into()), false, "registry_locked"),
             (Err("registry_corrupt".into()), false, "registry_corrupt"),
             (
@@ -2900,11 +2900,11 @@ mod tests {
             (
                 Ok("com.albox.app.launcher".into()),
                 true,
-                "mint_client_failed",
+                "create_client_failed",
             ),
         ] {
             let mut ctl = FakeControl {
-                fail_mint: mint,
+                fail_create,
                 fail_error: None,
                 calls: vec![],
                 ready: VecDeque::new(),
@@ -2952,7 +2952,7 @@ mod tests {
             (Duration::from_millis(5), "spawn_timeout"),
         ] {
             let mut ctl = FakeControl {
-                fail_mint: false,
+                fail_create: false,
                 fail_error: None,
                 calls: vec![],
                 ready: VecDeque::new(),
@@ -2980,7 +2980,7 @@ mod tests {
             assert_eq!(got, expected);
         }
         let mut ctl = FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -3014,7 +3014,7 @@ mod tests {
     fn run_logs_error_without_fallback() {
         let c = catalog();
         let control = FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::from([Ok(Some(7)), Err("closed".into())]),
@@ -3066,7 +3066,7 @@ mod tests {
     fn run_until_adopts_without_stop_all_on_startup_and_shutdown() {
         let c = catalog();
         let control = FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -3147,7 +3147,7 @@ mod tests {
         let state: SharedState<FakeControl, FakeSpawn> =
             Arc::new(Mutex::new(DispatcherState::new(catalog(), spawn)));
         state.lock().unwrap().control = Some(FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -3243,7 +3243,7 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), [Duration::from_millis(250)]);
 
         let ctl = FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -3279,7 +3279,7 @@ mod tests {
         let id = AppId::parse(b"com.albox.app.launcher").unwrap();
         let mut state = DispatcherState::new(catalog(), FakeSpawn::default());
         state.control = Some(FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -3313,7 +3313,7 @@ mod tests {
     fn restart_failure_uses_backoff_and_triggers_crash_loop() {
         let mut state = DispatcherState::new(catalog(), FakeSpawn::default());
         state.control = Some(FakeControl {
-            fail_mint: true,
+            fail_create: true,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -3385,7 +3385,7 @@ mod tests {
         let mut state: SharedState<FakeControl, FakeSpawn> =
             Arc::new(Mutex::new(DispatcherState::new(c, FakeSpawn::default())));
         state.lock().unwrap().control = Some(FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -3518,10 +3518,10 @@ mod tests {
     }
 
     #[test]
-    fn mint_failure_log_preserves_inner_detail_and_public_reason() {
+    fn create_client_failure_log_preserves_inner_detail_and_public_reason() {
         let mut state = DispatcherState::new(catalog(), FakeSpawn::default());
         state.control = Some(FakeControl {
-            fail_mint: true,
+            fail_create: true,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -3542,14 +3542,14 @@ mod tests {
         );
         assert_eq!(
             logs[0],
-            "DISPATCHER_LAUNCHER_FAILED reason=mint_client_failed detail=failed"
+            "DISPATCHER_LAUNCHER_FAILED reason=create_client_failed detail=failed"
         );
-        println!("MINT_FAILURE_DETAIL_LOG PASS");
+        println!("CREATE_CLIENT_FAILURE_DETAIL_LOG PASS");
     }
 
     fn timing_out_control(what: &str) -> FakeControl {
         FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: Some(what.into()),
             calls: vec![],
             ready: VecDeque::new(),
@@ -3558,9 +3558,9 @@ mod tests {
     }
 
     #[test]
-    fn slow_mint_on_restart_is_retried_without_counting_as_a_crash() {
+    fn slow_create_client_on_restart_is_retried_without_counting_as_a_crash() {
         let mut state = DispatcherState::new(catalog(), FakeSpawn::default());
-        state.control = Some(timing_out_control("mint_timeout"));
+        state.control = Some(timing_out_control("create_client_timeout"));
         let mut reg = registry(Ok("com.albox.app.launcher".into()));
         let mut last_log = None;
         for _ in 0..LAUNCHER_CRASH_LIMIT + 1 {
@@ -3625,7 +3625,7 @@ mod tests {
             fn list_clients(&mut self) -> Result<CompositorClients, String> {
                 self.clients.clone()
             }
-            fn mint_client(&mut self, _: &str, _: &str) -> Result<OwnedFd, String> {
+            fn create_client(&mut self, _: &str, _: &str) -> Result<OwnedFd, String> {
                 let (fd, _p) = UnixStream::pair().unwrap();
                 Ok(fd.into())
             }
@@ -3903,7 +3903,7 @@ mod tests {
                     clients: vec![],
                 })
             }
-            fn mint_client(&mut self, _: &str, _: &str) -> Result<OwnedFd, String> {
+            fn create_client(&mut self, _: &str, _: &str) -> Result<OwnedFd, String> {
                 Err(self.0.clone())
             }
         }
@@ -3942,7 +3942,7 @@ mod tests {
     }
 
     #[test]
-    fn slow_mint_on_start_retries_without_reconnecting() {
+    fn slow_create_client_on_start_retries_without_reconnecting() {
         struct OnceTimeoutControl(bool);
         impl ControlPeer for OnceTimeoutControl {
             fn list_clients(&mut self) -> Result<CompositorClients, String> {
@@ -3951,7 +3951,7 @@ mod tests {
                     clients: vec![],
                 })
             }
-            fn mint_client(&mut self, _: &str, _: &str) -> Result<OwnedFd, String> {
+            fn create_client(&mut self, _: &str, _: &str) -> Result<OwnedFd, String> {
                 if !self.0 {
                     self.0 = true;
                     return Err(IpcError::Timeout.to_string());
@@ -4043,7 +4043,7 @@ mod tests {
         let catalog = Arc::new(catalog());
         let state = Arc::new(Mutex::new(DispatcherState::new((*catalog).clone(), spawn)));
         state.lock().unwrap().control = Some(FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -4314,7 +4314,7 @@ mod tests {
         let state: SharedState<FakeControl, FakeSpawn> =
             Arc::new(Mutex::new(DispatcherState::new((*catalog).clone(), spawn)));
         state.lock().unwrap().control = Some(FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -4384,7 +4384,7 @@ mod tests {
             DispatcherState::new((*catalog).clone(), FakeSpawn::default()),
         ));
         state.lock().unwrap().control = Some(FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -4557,7 +4557,7 @@ mod tests {
         {
             let mut s = state.lock().unwrap();
             s.control = Some(FakeControl {
-                fail_mint: false,
+                fail_create: false,
                 fail_error: None,
                 calls: vec![],
                 ready: VecDeque::new(),
@@ -4607,7 +4607,7 @@ mod tests {
             DispatcherState::new((*cat).clone(), FakeSpawn::default()),
         ));
         state.lock().unwrap().control = Some(FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -4757,7 +4757,7 @@ mod tests {
         let state: SharedState<FakeControl, FakeSpawn> =
             Arc::new(Mutex::new(DispatcherState::new((*catalog).clone(), spawn)));
         state.lock().unwrap().control = Some(FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -4994,7 +4994,7 @@ mod tests {
             DispatcherState::new((*catalog).clone(), slow_spawn),
         ));
         state.lock().unwrap().control = Some(FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -5126,7 +5126,7 @@ mod tests {
         let state: SharedState<FakeControl, FakeSpawn> =
             Arc::new(Mutex::new(DispatcherState::new((*catalog).clone(), spawn)));
         state.lock().unwrap().control = Some(FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -5441,7 +5441,7 @@ mod tests {
                 },
             )));
         state.lock().unwrap().control = Some(FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -5553,7 +5553,7 @@ mod tests {
 
         // Control installed + start_launcher_state populates live_launcher.
         state.lock().unwrap().control = Some(FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -5655,7 +5655,7 @@ mod tests {
         {
             let mut es = err_state.lock().unwrap();
             es.control = Some(FakeControl {
-                fail_mint: false,
+                fail_create: false,
                 fail_error: None,
                 calls: vec![],
                 ready: VecDeque::new(),
@@ -5701,7 +5701,7 @@ mod tests {
             &state,
             || {
                 Ok(FakeControl {
-                    fail_mint: false,
+                    fail_create: false,
                     fail_error: None,
                     calls: vec![],
                     ready: VecDeque::from([Err("disconnected".into())]),
@@ -5935,7 +5935,7 @@ mod tests {
         {
             let mut s = state.lock().unwrap();
             s.control = Some(FakeControl {
-                fail_mint: false,
+                fail_create: false,
                 fail_error: None,
                 calls: vec![],
                 ready: VecDeque::new(),
@@ -6533,7 +6533,7 @@ mod tests {
             &state2,
             || {
                 Ok(FakeControl {
-                    fail_mint: false,
+                    fail_create: false,
                     fail_error: None,
                     calls: vec![],
                     ready: VecDeque::from([Ok(Some(1))]),
@@ -6623,7 +6623,7 @@ mod tests {
                 move || {
                     control_connect_count_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Ok(FakeControl {
-                        fail_mint: false,
+                        fail_create: false,
                         fail_error: None,
                         calls: vec![],
                         ready: VecDeque::from([Ok(Some(1))]),
@@ -7026,7 +7026,7 @@ mod tests {
         let state: SharedState<FakeControl, FakeSpawn> =
             Arc::new(Mutex::new(DispatcherState::new((*catalog).clone(), spawn)));
         state.lock().unwrap().control = Some(FakeControl {
-            fail_mint: false,
+            fail_create: false,
             fail_error: None,
             calls: vec![],
             ready: VecDeque::new(),
@@ -7151,17 +7151,17 @@ mod tests {
     }
 
     #[test]
-    fn bus_control_lists_activates_and_retries_mint_fd_limit_once() {
+    fn bus_control_lists_activates_and_retries_create_client_fd_limit_once() {
         let comp_iface = r#"
 schema = 1
 service = "com.albox.system.compositor"
-version = 1
+version = 2
 
 [requests.list_clients]
 payload = {}
 reply = {}
 
-[requests.mint_client]
+[requests.create_client]
 payload = { label = { type = "string" }, kind = { type = "string" } }
 reply = {}
 reply_fd = true
@@ -7176,7 +7176,7 @@ service = "com.albox.system.compositor"
 
 [requests]
 list_clients = ["com.albox.system.dispatcher"]
-mint_client = ["com.albox.system.dispatcher"]
+create_client = ["com.albox.system.dispatcher"]
 activate_app = ["com.albox.system.dispatcher"]
 "#;
         let (root, socket, mut broker) = policy_broker(
@@ -7186,8 +7186,8 @@ activate_app = ["com.albox.system.dispatcher"]
             &[DISPATCHER_ID, COMPOSITOR_ID],
         );
         let uid = unsafe { libc::geteuid() };
-        let mint_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mint_calls_bg = mint_calls.clone();
+        let create_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let create_calls_bg = create_calls.clone();
         let comp_socket = socket.clone();
         let comp = std::thread::spawn(move || {
             let mut client = connect(&comp_socket, COMPOSITOR_ID, BUS_WAIT).unwrap();
@@ -7199,8 +7199,9 @@ activate_app = ["com.albox.system.dispatcher"]
                     Err(_) => break,
                 };
                 match req.op.as_str() {
-                    "mint_client" => {
-                        let n = mint_calls_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    "create_client" => {
+                        let n =
+                            create_calls_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                         if n == 1 || n == 3 || n == 4 {
                             client.reply_error(&req, "fd_limit", "fd limit").unwrap();
                         } else {
@@ -7237,15 +7238,15 @@ activate_app = ["com.albox.system.dispatcher"]
 
         let bus = connect_bus(&socket, BUS_WAIT, uid).unwrap();
         let mut ctl = BusControl::new(bus, Duration::from_secs(2));
-        // 1st mint_client hits fd_limit, retry succeeds -> 2 calls total.
-        let _fd = ctl.mint_client("com.albox.app.launcher", "launcher").unwrap();
-        assert_eq!(mint_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-        // 3rd + 4th mint_client both hit fd_limit -> returns Err("fd_limit") after 1 retry.
+        // 1st create_client hits fd_limit, retry succeeds -> 2 calls total.
+        let _fd = ctl.create_client("com.albox.app.launcher", "launcher").unwrap();
+        assert_eq!(create_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // 3rd + 4th create_client both hit fd_limit -> returns Err("fd_limit") after 1 retry.
         assert_eq!(
-            ctl.mint_client("com.albox.app.a", "app").unwrap_err(),
+            ctl.create_client("com.albox.app.a", "app").unwrap_err(),
             "fd_limit"
         );
-        assert_eq!(mint_calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert_eq!(create_calls.load(std::sync::atomic::Ordering::SeqCst), 4);
         // Valid list_clients.
         let clients = ctl.list_clients().unwrap();
         assert_eq!(clients.epoch, 7);
@@ -7427,8 +7428,8 @@ activate_app = ["com.albox.system.dispatcher"]
                     }],
                 })
             }
-            fn mint_client(&mut self, _: &str, _: &str) -> Result<OwnedFd, String> {
-                panic!("must not mint when launcher is adopted");
+            fn create_client(&mut self, _: &str, _: &str) -> Result<OwnedFd, String> {
+                panic!("must not create a client when launcher is adopted");
             }
         }
         let state: SharedState<LiveControl, LiveSpawn> = Arc::new(Mutex::new(DispatcherState::new(
@@ -7591,7 +7592,7 @@ activate_app = ["com.albox.system.dispatcher"]
 
     #[test]
     fn compositor_outage_does_not_burn_crash_budget() {
-        // Sub-case A: target_unavailable on mint_client
+        // Sub-case A: target_unavailable on create_client
         struct FlakyControl(Option<String>);
         impl ControlPeer for FlakyControl {
             fn list_clients(&mut self) -> Result<CompositorClients, String> {
@@ -7600,7 +7601,7 @@ activate_app = ["com.albox.system.dispatcher"]
                     clients: vec![],
                 })
             }
-            fn mint_client(&mut self, _: &str, _: &str) -> Result<OwnedFd, String> {
+            fn create_client(&mut self, _: &str, _: &str) -> Result<OwnedFd, String> {
                 if let Some(err) = &self.0 {
                     return Err(err.clone());
                 }

@@ -5,7 +5,7 @@ use crate::request::{AppId, RequestError};
 use crate::table::Table;
 use crate::target::{Target, TargetError};
 
-/// Fd number the minted Wayland socket must have in the child.
+/// Fd number the created Wayland socket must have in the child.
 pub const WAYLAND_FD: i32 = 3;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -24,7 +24,7 @@ pub struct SpawnPlan {
     pub app_dir: PathBuf,
     pub args: Vec<String>,
     pub target: Target,
-    /// The minted fd must be dup'd to this number; all other fds are closed.
+    /// The created fd must be dup'd to this number; all other fds are closed.
     pub fd: i32,
 }
 
