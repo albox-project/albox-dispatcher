@@ -539,7 +539,10 @@ pub(crate) mod tests {
         assert_eq!(os.start_time(0), 0);
         assert_eq!(os.start_time(-1), 0);
         let me = std::process::id() as i32;
-        assert!(os.start_time(me) > 0, "expected non-zero start_time for self");
+        assert!(
+            os.start_time(me) > 0,
+            "expected non-zero start_time for self"
+        );
     }
 
     #[test]

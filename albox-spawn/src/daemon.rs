@@ -694,10 +694,7 @@ mod tests {
         // Reject extra fields and fd on list.
         let mut c = Client::from_stream(stream, t);
         assert_eq!(
-            c.request("list", json!({"id":"a"}))
-                .unwrap()
-                .message
-                .kind,
+            c.request("list", json!({"id":"a"})).unwrap().message.kind,
             Kind::Error
         );
         let (fd, _peer) = UnixStream::pair().unwrap();

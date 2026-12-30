@@ -130,7 +130,10 @@ fn resolve_app_uid(
         eprintln!("albox-spawn: uid map {}: {msg}", path.display());
         TargetError::Missing
     };
-    let dir_path = path.parent().and_then(cstr).ok_or_else(|| fail("bad parent"))?;
+    let dir_path = path
+        .parent()
+        .and_then(cstr)
+        .ok_or_else(|| fail("bad parent"))?;
     let name = path
         .file_name()
         .map(Path::new)
@@ -151,7 +154,9 @@ fn resolve_app_uid(
     }
     // SAFETY: open just returned this fd and nothing else owns it.
     let dir = File::from(unsafe { OwnedFd::from_raw_fd(dfd) });
-    let dm = dir.metadata().map_err(|e| fail(&format!("stat parent: {e}")))?;
+    let dm = dir
+        .metadata()
+        .map_err(|e| fail(&format!("stat parent: {e}")))?;
     if !dm.is_dir() || dm.uid() != owner || dm.mode() & 0o022 != 0 {
         return Err(fail("unsafe parent dir owner or mode"));
     }
@@ -343,7 +348,9 @@ fn openat2_raw(dir: RawFd, path: &CString, flags: i32, resolve: u64) -> Result<O
         )
     };
     if fd < 0 {
-        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
+        return Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO));
     }
     // SAFETY: the syscall returned a new fd that nothing else owns.
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
@@ -969,7 +976,11 @@ mod tests {
     #[test]
     #[ignore = "requires unprivileged userns (unshare --user --map-auto --map-root-user)"]
     fn isolated_apps_do_not_exhaust_nproc() {
-        assert_eq!(me(), 0, "run under unshare --user --map-auto --map-root-user");
+        assert_eq!(
+            me(),
+            0,
+            "run under unshare --user --map-auto --map-root-user"
+        );
         let d = dir("nproc-iso");
         let map_path = d.join("uids");
         let app_a = AppId::parse(b"app-a").unwrap();
@@ -1017,7 +1028,10 @@ mod tests {
         let _guard_a = KillGroup(pid_a);
         let mut line_a = String::new();
         std::io::BufRead::read_line(&mut std::io::BufReader::new(&mut rd_a), &mut line_a).unwrap();
-        assert!(line_a.contains(&format!("uid={}", target_a.uid)), "app-a: {line_a}");
+        assert!(
+            line_a.contains(&format!("uid={}", target_a.uid)),
+            "app-a: {line_a}"
+        );
 
         // Negative control: same app_id/UID hits EAGAIN (errno 11).
         let (pid_a2, mut rd_a2) = launch_probe(target_a_again, "try", None);
@@ -1053,10 +1067,18 @@ mod tests {
         let mut called = false;
         let unknown = AppId::parse(b"missing").unwrap();
         assert_eq!(
-            prepare_plan(&table_path, &none, me(), me() + 1, &unknown, &TestFs, |_| {
-                called = true;
-                resolve_app_uid(&map_path, &unknown, me(), me() + 1)
-            }),
+            prepare_plan(
+                &table_path,
+                &none,
+                me(),
+                me() + 1,
+                &unknown,
+                &TestFs,
+                |_| {
+                    called = true;
+                    resolve_app_uid(&map_path, &unknown, me(), me() + 1)
+                }
+            ),
             Err(err("unknown_id"))
         );
         assert!(!called);

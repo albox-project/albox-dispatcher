@@ -54,10 +54,8 @@ fn main() {
             std::process::exit(1)
         }
     };
-    let broker_uid = match albox_ipc::broker::read_broker_uid(
-        albox_ipc::broker::BROKER_UID_FILE,
-        0,
-    ) {
+    let broker_uid = match albox_ipc::broker::read_broker_uid(albox_ipc::broker::BROKER_UID_FILE, 0)
+    {
         Ok(uid) => uid,
         Err(e) => {
             eprintln!("DISPATCHER_BUS_UNAVAILABLE {e}");

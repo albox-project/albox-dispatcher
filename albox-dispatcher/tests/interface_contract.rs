@@ -7,10 +7,10 @@ use albox_ipc::{Kind, Message};
 use albox_ipc_codegen::schema::{parse_acl, parse_interface};
 use serde_json::{json, Value};
 
-const INTERFACE_TOML: &str =
-    include_str!("../../albox-dispatcher-api/files/albox-ipc/com.albox.system.dispatcher.interface.toml");
-const ACL_TOML: &str =
-    include_str!("../../files/albox-ipc/com.albox.system.dispatcher.acl.toml");
+const INTERFACE_TOML: &str = include_str!(
+    "../../albox-dispatcher-api/files/albox-ipc/com.albox.system.dispatcher.interface.toml"
+);
+const ACL_TOML: &str = include_str!("../../files/albox-ipc/com.albox.system.dispatcher.acl.toml");
 
 fn req(op: &str, payload: Value) -> Message {
     Message::new(Kind::Request, 1, op, payload)
@@ -46,7 +46,14 @@ fn interface_and_acl_validate_against_schema() {
         acl.requests.get("identify_pid"),
         Some(&vec!["com.albox.system.ipc-broker".to_string()])
     );
-    for op in ["list", "snapshot", "subscribe", "launch", "stop", "activate"] {
+    for op in [
+        "list",
+        "snapshot",
+        "subscribe",
+        "launch",
+        "stop",
+        "activate",
+    ] {
         assert_eq!(acl.requests.get(op), Some(&expected_common), "request {op}");
     }
     for ev in ["app_state", "app_state_gap"] {
@@ -58,13 +65,18 @@ fn interface_and_acl_validate_against_schema() {
     }
     for (op, callers) in &acl.requests {
         assert!(
-            !callers.iter().any(|c| c == "com.albox.system.*" || c == "com.albox.system.compositor"),
+            !callers
+                .iter()
+                .any(|c| c == "com.albox.system.*" || c == "com.albox.system.compositor"),
             "compositor must not be allowed on request {op}: {callers:?}"
         );
     }
     for (ev, spec) in &acl.events {
         assert!(
-            !spec.to.iter().any(|c| c == "com.albox.system.*" || c == "com.albox.system.compositor"),
+            !spec
+                .to
+                .iter()
+                .any(|c| c == "com.albox.system.*" || c == "com.albox.system.compositor"),
             "compositor must not receive event {ev}: {:?}",
             spec.to
         );
@@ -149,7 +161,12 @@ fn parse_event_round_trips_and_rejects_spoofed_from() {
             seq: 7,
             data,
         };
-        let mut msg = Message::new(Kind::Event, 0, "app_state", serde_json::to_value(&ev).unwrap());
+        let mut msg = Message::new(
+            Kind::Event,
+            0,
+            "app_state",
+            serde_json::to_value(&ev).unwrap(),
+        );
         msg.from = Some(SERVICE_ID.into());
         let parsed = parse_event(&msg).expect("valid app_state");
         assert!(matches!(parsed, Ok(DispatcherEventPayload::AppState(_))));
@@ -193,7 +210,8 @@ fn replies_deserialize_into_generated_types() {
         "cursor": {"epoch": 1, "seq": 2}
     }))
     .unwrap();
-    let _: SubscribeReply = serde_json::from_value(json!({"cursor": {"epoch": 1, "seq": 2}})).unwrap();
+    let _: SubscribeReply =
+        serde_json::from_value(json!({"cursor": {"epoch": 1, "seq": 2}})).unwrap();
     let _: LaunchReply = serde_json::from_value(json!({"id": "com.albox.app.a"})).unwrap();
     let _: StopReply = serde_json::from_value(json!({"id": "com.albox.app.a"})).unwrap();
     let _: ActivateReply = serde_json::from_value(json!({"id": "com.albox.app.a"})).unwrap();
